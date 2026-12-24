@@ -1,0 +1,803 @@
+import AppKit
+import SwiftUI
+
+/// Keeps macOS `MenuBarExtra(.window)` top edge pinned right beneath the menu bar
+/// whenever SwiftUI dynamically resizes content (e.g. Mounted -> Unmounted or expanding logs).
+private struct MenuBarWindowTopAnchor: NSViewRepresentable {
+    let layoutKey: String
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { [weak view] in
+            context.coordinator.pinWindow(view?.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { [weak nsView] in
+            context.coordinator.pinWindow(nsView?.window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        private var anchoredMaxY: CGFloat?
+
+        func pinWindow(_ window: NSWindow?) {
+            guard let window else { return }
+            let screenTop = (window.screen ?? NSScreen.main)?.visibleFrame.maxY
+            // Capture the highest top edge when the popover first appears directly under the menu bar.
+            if let currentTop = anchoredMaxY {
+                let targetMaxY = screenTop.map { min(currentTop, $0) } ?? currentTop
+                let curFrame = window.frame
+                if abs(curFrame.maxY - targetMaxY) > 1.0 {
+                    var next = curFrame
+                    next.origin.y = targetMaxY - next.height
+                    window.setFrame(next, display: true, animate: false)
+                }
+            } else {
+                anchoredMaxY = screenTop.map { max(window.frame.maxY, $0 - 6) } ?? window.frame.maxY
+                if let targetMaxY = anchoredMaxY, abs(window.frame.maxY - targetMaxY) > 1.0 {
+                    var next = window.frame
+                    next.origin.y = targetMaxY - next.height
+                    window.setFrame(next, display: true, animate: false)
+                }
+            }
+        }
+    }
+}
+
+@main
+struct MacUDFApp: App {
+    @StateObject private var controller = MacUDFController()
+
+    var body: some Scene {
+        MenuBarExtra {
+            PopoverContentView(controller: controller)
+                .frame(width: 380)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .background(
+                    MenuBarWindowTopAnchor(
+                        layoutKey: "\(controller.status?.active != nil)-\(controller.status?.macfuse5State ?? "")-\(controller.dismissInstallPrompt)-\(controller.status?.detectedBlank != nil)-\(controller.showLogs)-\(controller.status?.active?.dirtyCount ?? 0)-\(controller.probeInfo?.ok ?? false)-\(controller.errorBanner != nil)-\(controller.infoBanner != nil)-\(controller.isBusy)-\(controller.status?.active?.isSyncing ?? false)"
+                    )
+                )
+        } label: {
+            MenuBarIconLabel(controller: controller)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+struct MenuBarIconLabel: View {
+    @ObservedObject var controller: MacUDFController
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if let act = controller.status?.active {
+                Image(systemName: act.isSyncing ? "arrow.triangle.2.circlepath.circle.fill" : "opticaldisc.fill")
+                if act.dirtyCount > 0 {
+                    Text("\(act.dirtyCount)")
+                        .font(.caption2.monospacedDigit())
+                }
+            } else {
+                Image(systemName: "opticaldisc")
+            }
+        }
+    }
+}
+
+private struct CardContainer<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+    }
+}
+
+struct PopoverContentView: View {
+    @ObservedObject var controller: MacUDFController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Header
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(controller.status?.active != nil ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.12))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: "opticaldisc.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(controller.status?.active != nil ? Color.accentColor : Color.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("MacUDF 光盘 U 盘模式")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(controller.status?.macfuse5Available == true ? Color.green : Color.blue)
+                            .frame(width: 6, height: 6)
+                        Text(controller.status?.macfuse5Available == true ? "macFUSE 5 (FSKit) 就绪" : "零依赖内置 NFSv3 引擎")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await controller.refreshStatus() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .background(Color.primary.opacity(0.06), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("刷新状态")
+            }
+
+            if let err = controller.errorBanner {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .font(.caption)
+                        .padding(.top, 1)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button {
+                        controller.errorBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.red.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.red.opacity(0.2), lineWidth: 1)
+                )
+            }
+
+            if let info = controller.infoBanner {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.caption)
+                        .padding(.top, 1)
+                    Text(info)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button {
+                        controller.infoBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.green.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.green.opacity(0.22), lineWidth: 1)
+                )
+            }
+
+            if let mfState = controller.status?.macfuse5State,
+               (mfState == "needs_registration" || mfState == "disabled" || (mfState == "not_installed" && !controller.dismissInstallPrompt)) {
+                MacFuseSetupBanner(controller: controller, state: mfState)
+            }
+
+            let daemonPhase = controller.status?.progressPhase ?? ""
+            let useLocalProg = !controller.localProgressPhase.isEmpty
+            let activePhase = useLocalProg ? controller.localProgressPhase : daemonPhase
+            let progDone = useLocalProg ? controller.localProgressDone : (controller.status?.progressDone ?? 0)
+            let progTotal = useLocalProg ? controller.localProgressTotal : (controller.status?.progressTotal ?? 0)
+            let showProgress = controller.isBusy || (controller.status?.active?.isSyncing == true) || !activePhase.isEmpty
+            if showProgress {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(!activePhase.isEmpty ? activePhase : (controller.busyLabel.isEmpty ? "正在刻录同步..." : controller.busyLabel))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if progTotal > 0 {
+                            let pct = min(100, Int((Double(progDone) / Double(progTotal)) * 100.0))
+                            Text("\(pct)%")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    if progTotal > 0 {
+                        let frac = min(1.0, Double(progDone) / Double(progTotal))
+                        ProgressView(value: frac)
+                            .tint(.accentColor)
+                        HStack {
+                            Text("\(formatBytes(progDone)) / \(formatBytes(progTotal))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.1))
+                )
+            }
+
+            if let active = controller.status?.active {
+                MountedDiscSection(controller: controller, active: active)
+            } else {
+                UnmountedDriveSection(controller: controller)
+            }
+
+            // Quick preferences row (Auto-Mount & Launch at Login)
+            HStack(spacing: 12) {
+                Toggle("插盘自动挂载", isOn: Binding(
+                    get: { controller.autoMount },
+                    set: { controller.setAutoMount($0) }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.caption)
+
+                Toggle("开机自启", isOn: Binding(
+                    get: { controller.launchAtLogin },
+                    set: { controller.setLaunchAtLogin($0) }
+                ))
+                .toggleStyle(.checkbox)
+                .font(.caption)
+
+                Spacer()
+            }
+
+            // Logs disclosure
+            DisclosureGroup(isExpanded: $controller.showLogs) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array((controller.status?.logs ?? []).suffix(12).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(8)
+                }
+                .frame(height: 92)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+                .padding(.top, 4)
+            } label: {
+                Text("运行日志")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            HStack {
+                Text("UDF 2.01 + VAT · 自动过滤 .DS_Store / ._*")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button("退出") {
+                    controller.shutdownAndQuit()
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.red)
+            }
+        }
+        .padding(16)
+    }
+}
+
+struct MacFuseSetupBanner: View {
+    @ObservedObject var controller: MacUDFController
+    let state: String
+
+    var body: some View {
+        CardContainer {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: state == "not_installed" ? "arrow.down.circle.fill" : "puzzlepiece.extension.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text(titleText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if state == "not_installed" {
+                        Button {
+                            controller.dismissInstallPrompt = true
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("本次暂不提示（内置 NFSv3 仍可正常使用）")
+                    }
+                }
+                Text(subtitleText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if state == "not_installed" {
+                    HStack(spacing: 6) {
+                        Button {
+                            controller.installMacFuseOnline()
+                        } label: {
+                            Label("一键安装 macFUSE 5", systemImage: "arrow.down.circle")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(controller.isBusy)
+
+                        Button("本地安装包") {
+                            controller.installMacFuseFromLocalPicker()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(controller.isBusy)
+
+                        Button("官网") {
+                            controller.openMacFuseWebsite()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Button {
+                            controller.registerMacFuseExtension()
+                        } label: {
+                            Label(state == "disabled" ? "重新注册" : "一键注册扩展", systemImage: "wand.and.stars")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(controller.isBusy)
+
+                        Button {
+                            controller.openExtensionSettings()
+                        } label: {
+                            Label("打开扩展设置", systemImage: "gearshape")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+    }
+
+    private var titleText: String {
+        switch state {
+        case "not_installed":
+            return "可选增强：安装官方 macFUSE 5 (FSKit)"
+        case "disabled":
+            return "macFUSE 5 扩展未开启"
+        default:
+            return "检测到 macFUSE 5（未注册 FSKit 扩展）"
+        }
+    }
+
+    private var subtitleText: String {
+        switch state {
+        case "not_installed":
+            return "当前内置 NFSv3 已可零依赖读写光盘；一键安装官方签名 macFUSE 5 后可切换原生 FSKit 模式（需管理员密码并重启一次，macFUSE © Benjamin Fleischer）。"
+        case "disabled":
+            return "请在系统设置「登录项与扩展 → 文件系统扩展」中打开 macFUSE 开关，当前自动使用内置 NFSv3。"
+        default:
+            return "一键注册后即可启用原生 FSKit 本地卷模式（未注册时自动回退至内置 NFSv3）。"
+        }
+    }
+}
+
+struct MountedDiscSection: View {
+    @ObservedObject var controller: MacUDFController
+    let active: ActiveMountInfo
+
+    var usedFraction: Double {
+        guard active.totalBytes > 0 else { return 0 }
+        return min(1.0, Double(active.usedBytes) / Double(active.totalBytes))
+    }
+
+    var shortBackendLabel: String {
+        if active.backend.contains("macFUSE") {
+            return "macFUSE 5 (FSKit)"
+        }
+        return "内置 NFSv3"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Disc Info & Capacity Card
+            CardContainer {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(active.label)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            Text("\(active.driveName) · \(active.mediaProfile)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            controller.openInFinder()
+                        } label: {
+                            Label("打开访达", systemImage: "folder.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
+                    // Subtle status chips
+                    HStack(spacing: 6) {
+                        Text(shortBackendLabel)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+
+                        if active.readOnly {
+                            Text("只读")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.red)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.red.opacity(0.12), in: Capsule())
+                        } else {
+                            Text("可追加读写")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.green.opacity(0.12), in: Capsule())
+                        }
+
+                        Spacer()
+                        if let vat = active.vatLba {
+                            Text("VAT #\(vat)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    if active.fallbackReason != nil {
+                        Text("已自动启用零依赖内置 NFSv3（注册 macFUSE 5 并重启后将自动切换原生 FSKit）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    // Capacity bar
+                    VStack(alignment: .leading, spacing: 5) {
+                        ProgressView(value: usedFraction)
+                            .tint(.accentColor)
+                        HStack {
+                            Text("可用 \(formatBytes(active.freeBytes))")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if active.stagedBytes > 0 {
+                                Text("待刻录 \(formatBytes(active.stagedBytes))")
+                                    .foregroundStyle(Color.accentColor)
+                                    .fontWeight(.medium)
+                            }
+                            Text("共 \(formatBytes(active.totalBytes))")
+                                .foregroundStyle(.tertiary)
+                        }
+                        .font(.caption2.monospacedDigit())
+                    }
+                }
+            }
+
+            // Pending changes & Sync Card
+            CardContainer {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(active.dirtyCount > 0 ? Color.accentColor : Color.green)
+                                .frame(width: 7, height: 7)
+                            Text(active.dirtyCount > 0 ? "待刻录变更（\(active.dirtyCount) 项）" : "光盘已同步，无待写变更")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        Spacer()
+                        Picker("自动同步", selection: Binding(
+                            get: { controller.autoSyncSecs },
+                            set: { controller.updateAutoSync(secs: $0) }
+                        )) {
+                            Text("仅手动").tag(UInt64(0))
+                            Text("5秒自动").tag(UInt64(5))
+                            Text("15秒自动").tag(UInt64(15))
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                        .frame(width: 92)
+                    }
+
+                    if !active.changes.isEmpty {
+                        let listHeight = min(CGFloat(active.changes.count) * 22 + 12, 110)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(active.changes.prefix(30)) { ch in
+                                    HStack(spacing: 6) {
+                                        Text(badge(for: ch.kind))
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(color(for: ch.kind))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(color(for: ch.kind).opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                                        Text(ch.path)
+                                            .font(.caption)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                        if ch.size > 0 {
+                                            Text(formatBytes(ch.size))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(6)
+                        }
+                        .frame(height: listHeight)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color(nsColor: .textBackgroundColor))
+                        )
+                    }
+
+                    Button {
+                        controller.syncNow()
+                    } label: {
+                        Label(
+                            active.dirtyCount > 0 ? "立即合并刻录同步（\(active.dirtyCount) 项）" : "当前无需同步",
+                            systemImage: active.dirtyCount > 0 ? "arrow.up.circle.fill" : "checkmark.circle"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .disabled(active.dirtyCount == 0 || controller.isBusy || active.isSyncing)
+                }
+            }
+
+            // Eject Controls
+            HStack(spacing: 8) {
+                Button {
+                    controller.unmount(closeSession: false, eject: true)
+                } label: {
+                    Label("快速弹出", systemImage: "eject.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .help("同步缓存后弹出，保留会话开放以便继续追加写入")
+
+                Button {
+                    controller.unmount(closeSession: true, eject: true)
+                } label: {
+                    Label("兼容弹出(关会话)", systemImage: "lock.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .help("同步并关闭会话（补齐300扇区+AVDP+VAT），确保其他 Mac/Windows/老设备可直接读取")
+            }
+
+            HStack {
+                Button("仅卸载（不弹仓）") {
+                    controller.unmount(closeSession: false, eject: false)
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer()
+            }
+        }
+    }
+
+    private func badge(for kind: String) -> String {
+        switch kind {
+        case "add": return "新增"
+        case "modify": return "修改"
+        case "mkdir": return "建夹"
+        case "rename": return "移动"
+        case "delete": return "删除"
+        default: return kind
+        }
+    }
+
+    private func color(for kind: String) -> Color {
+        switch kind {
+        case "add", "mkdir": return .green
+        case "modify", "rename": return .blue
+        case "delete": return .red
+        default: return .secondary
+        }
+    }
+}
+
+struct UnmountedDriveSection: View {
+    @ObservedObject var controller: MacUDFController
+
+    var body: some View {
+        let drives = controller.status?.drives ?? []
+        VStack(alignment: .leading, spacing: 10) {
+            if drives.isEmpty {
+                CardContainer {
+                    VStack(spacing: 8) {
+                        Image(systemName: "externaldrive.badge.questionmark")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.secondary)
+                        Text("未检测到外置光驱")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text("插入 USB 移动光驱并放入 CD-R / DVD-R 后点击右上角刷新")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                }
+            } else {
+                ForEach(drives) { drv in
+                    CardContainer {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Image(systemName: "opticaldiscdrive.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(drv.name) (rev \(drv.revision))")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(drv.hasMedia ? "已检测到光盘 (\(drv.bsdName ?? "未分配"))" : "无光盘")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("探测") {
+                                    controller.probeDrive(index: drv.index)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            if let blank = controller.status?.detectedBlank {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("检测到空白光盘: \(blank.profile) · 可用 \(formatBytes(blank.freeBytes))")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    HStack {
+                                        TextField("卷标名称", text: $controller.formatLabel)
+                                            .textFieldStyle(.roundedBorder)
+                                            .controlSize(.small)
+                                        Button("初始化 UDF 2.01") {
+                                            controller.formatBlankDisc(index: drv.index)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(controller.isBusy)
+                                    }
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.accentColor.opacity(0.08))
+                                )
+                            } else if let probe = controller.probeInfo, probe.ok {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("介质: \(probe.profile ?? "未知") · 状态: \(probe.discStatus ?? "未知")")
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                    if let free = probe.freeBytes, free > 0 {
+                                        Text("可用空间: \(formatBytes(free))")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color(nsColor: .textBackgroundColor))
+                                )
+                            }
+
+                            Picker("挂载方式", selection: $controller.backendPref) {
+                                ForEach(BackendPreference.allCases) { opt in
+                                    Text(opt.title).tag(opt)
+                                }
+                            }
+                            .controlSize(.small)
+
+                            if controller.status?.detectedBlank == nil && controller.probeInfo?.isBlank == true {
+                                HStack {
+                                    TextField("卷标名称", text: $controller.formatLabel)
+                                        .textFieldStyle(.roundedBorder)
+                                        .controlSize(.small)
+                                    Button("初始化 UDF 2.01") {
+                                        controller.formatBlankDisc(index: drv.index)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(controller.isBusy)
+                                }
+                            }
+
+                            Button {
+                                controller.mountDrive(index: drv.index)
+                            } label: {
+                                Label("挂载为可写 U 盘模式", systemImage: "externaldrive.fill.badge.plus")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(controller.isBusy)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

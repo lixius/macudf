@@ -1,0 +1,15 @@
+[package]
+name = "macudf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "macudf"
+path = "src/main.rs"
+
+[dependencies]
+macudf-mmc = { path = "../macudf-mmc" }
+macudf-udf = { path = "../macudf-udf" }
+macudf-vfs = { path = "../macudf-vfs" }
+macudf-mount = { path = "../macudf-mount" }

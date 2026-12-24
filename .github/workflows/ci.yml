@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust tests (workspace)
+        run: cargo test --workspace
+
+      - name: Build Rust release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: cargo build --release --workspace
+
+      - name: Build SwiftUI menu bar app
+        working-directory: app/MacUDFApp
+        run: swift build -c release

@@ -1,0 +1,8 @@
+[package]
+name = "macudf-udf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+macudf-mmc = { path = "../macudf-mmc" }

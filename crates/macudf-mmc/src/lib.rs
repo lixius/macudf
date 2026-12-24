@@ -1,0 +1,14 @@
+pub mod cdb;
+pub mod device;
+pub mod error;
+pub mod macos;
+pub mod mock;
+pub mod types;
+
+pub use device::{BurnProgress, MmcDrive, OpticalDevice, ScsiResponse, ScsiTransport};
+pub use error::{MmcError, Result, SenseData};
+pub use mock::{MockMediaKind, MockOpticalDevice};
+pub use types::*;
+
+#[cfg(target_os = "macos")]
+pub use macos::{MacOpticalTransport, OpticalMountBlocker, list_drives};

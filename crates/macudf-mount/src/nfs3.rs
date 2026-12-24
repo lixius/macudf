@@ -1,0 +1,1036 @@
+//! Zero-dependency pure-Rust embedded NFSv3 + MOUNTv3 TCP loopback server (RFC 5531 + RFC 1813).
+//!
+//! Serves both MOUNTv3 (program 100005) and NFSv3 (program 100003) on a single loopback TCP port
+//! so macOS `mount_nfs -o vers=3,tcp,port=P,mountport=P,nolocks,noac,soft,intr` mounts cleanly
+//! with ZERO external FUSE drivers, ZERO kernel extensions, and ZERO SIP changes.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use macudf_mmc::OpticalDevice;
+use macudf_vfs::{OverlayFs, ROOT_INO, VAttr, VFileType, VfsError};
+
+use crate::error::{MountError, Result};
+
+const RPC_CALL: u32 = 0;
+const RPC_REPLY: u32 = 1;
+const MSG_ACCEPTED: u32 = 0;
+const SUCCESS: u32 = 0;
+const PROG_UNAVAIL: u32 = 1;
+const PROC_UNAVAIL: u32 = 3;
+const GARBAGE_ARGS: u32 = 4;
+
+const PROG_NFS: u32 = 100_003;
+const PROG_MOUNT: u32 = 100_005;
+
+const FH_MAGIC: &[u8; 8] = b"MACUDFFH";
+const WRITE_VERF: [u8; 8] = *b"MUDFV001";
+
+// NFSv3 status codes
+const NFS3_OK: u32 = 0;
+const NFS3ERR_NOENT: u32 = 2;
+const NFS3ERR_IO: u32 = 5;
+const NFS3ERR_ACCES: u32 = 13;
+const NFS3ERR_EXIST: u32 = 17;
+const NFS3ERR_NOTDIR: u32 = 20;
+const NFS3ERR_ISDIR: u32 = 21;
+const NFS3ERR_INVAL: u32 = 22;
+const NFS3ERR_NOSPC: u32 = 28;
+const NFS3ERR_ROFS: u32 = 30;
+const NFS3ERR_NOTEMPTY: u32 = 66;
+const NFS3ERR_STALE: u32 = 70;
+const NFS3ERR_NOTSUPP: u32 = 10004;
+
+fn vfs_err_to_nfs3(e: &VfsError) -> u32 {
+    match e {
+        VfsError::NotFound => NFS3ERR_NOENT,
+        VfsError::AlreadyExists => NFS3ERR_EXIST,
+        VfsError::NotADirectory => NFS3ERR_NOTDIR,
+        VfsError::IsADirectory => NFS3ERR_ISDIR,
+        VfsError::DirectoryNotEmpty => NFS3ERR_NOTEMPTY,
+        VfsError::InvalidInput(_) => NFS3ERR_INVAL,
+        VfsError::PermissionDenied => NFS3ERR_ACCES,
+        VfsError::ReadOnly => NFS3ERR_ROFS,
+        VfsError::NoSpace => NFS3ERR_NOSPC,
+        VfsError::Io(_) | VfsError::Udf(_) => NFS3ERR_IO,
+    }
+}
+
+struct XdrReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> XdrReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        if self.pos + 4 > self.buf.len() {
+            return None;
+        }
+        let v = u32::from_be_bytes(self.buf[self.pos..self.pos + 4].try_into().ok()?);
+        self.pos += 4;
+        Some(v)
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        if self.pos + 8 > self.buf.len() {
+            return None;
+        }
+        let v = u64::from_be_bytes(self.buf[self.pos..self.pos + 8].try_into().ok()?);
+        self.pos += 8;
+        Some(v)
+    }
+
+    fn read_opaque(&mut self) -> Option<&'a [u8]> {
+        let len = self.read_u32()? as usize;
+        let padded = (len + 3) & !3;
+        if self.pos + padded > self.buf.len() {
+            return None;
+        }
+        let slice = &self.buf[self.pos..self.pos + len];
+        self.pos += padded;
+        Some(slice)
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let bytes = self.read_opaque()?;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn read_fh(&mut self) -> Option<u64> {
+        let bytes = self.read_opaque()?;
+        if bytes.len() != 16 || &bytes[0..8] != FH_MAGIC {
+            return None;
+        }
+        Some(u64::from_be_bytes(bytes[8..16].try_into().ok()?))
+    }
+
+    fn skip_opaque(&mut self) -> Option<()> {
+        let _ = self.read_opaque()?;
+        Some(())
+    }
+
+    fn skip_bytes(&mut self, n: usize) -> Option<()> {
+        let padded = (n + 3) & !3;
+        if self.pos + padded > self.buf.len() {
+            return None;
+        }
+        self.pos += padded;
+        Some(())
+    }
+}
+
+struct XdrWriter {
+    buf: Vec<u8>,
+}
+
+impl XdrWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(256),
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn write_bool(&mut self, v: bool) {
+        self.write_u32(if v { 1 } else { 0 });
+    }
+
+    fn write_opaque(&mut self, data: &[u8]) {
+        self.write_u32(data.len() as u32);
+        self.buf.extend_from_slice(data);
+        let pad = (4 - (data.len() % 4)) % 4;
+        for _ in 0..pad {
+            self.buf.push(0);
+        }
+    }
+
+    fn write_fixed(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+        let pad = (4 - (data.len() % 4)) % 4;
+        for _ in 0..pad {
+            self.buf.push(0);
+        }
+    }
+
+    fn write_fh(&mut self, ino: u64) {
+        let mut fh = [0u8; 16];
+        fh[0..8].copy_from_slice(FH_MAGIC);
+        fh[8..16].copy_from_slice(&ino.to_be_bytes());
+        self.write_opaque(&fh);
+    }
+
+    fn write_fattr3(&mut self, attr: &VAttr, uid: u32, gid: u32) {
+        let ftype = match attr.kind {
+            VFileType::RegularFile => 1u32, // NF3REG
+            VFileType::Directory => 2u32,   // NF3DIR
+        };
+        self.write_u32(ftype);
+        self.write_u32(attr.mode & 0o7777);
+        self.write_u32(attr.nlink);
+        self.write_u32(uid);
+        self.write_u32(gid);
+        self.write_u64(attr.size);
+        let used = attr.size.div_ceil(2048) * 2048;
+        self.write_u64(used);
+        self.write_u32(0); // rdev major
+        self.write_u32(0); // rdev minor
+        self.write_u64(0x4D41_4355_4446_0001); // fsid
+        self.write_u64(attr.ino); // fileid
+        self.write_u32(attr.atime_sec.max(0) as u32);
+        self.write_u32(0);
+        self.write_u32(attr.mtime_sec.max(0) as u32);
+        self.write_u32(0);
+        self.write_u32(attr.ctime_sec.max(0) as u32);
+        self.write_u32(0);
+    }
+
+    fn write_post_op_attr(&mut self, attr: Option<&VAttr>, uid: u32, gid: u32) {
+        match attr {
+            Some(a) => {
+                self.write_bool(true);
+                self.write_fattr3(a, uid, gid);
+            }
+            None => self.write_bool(false),
+        }
+    }
+
+    fn write_wcc_data(&mut self, post: Option<&VAttr>, uid: u32, gid: u32) {
+        self.write_bool(false); // pre_op_attr omitted
+        self.write_post_op_attr(post, uid, gid);
+    }
+}
+
+/// Parse NFSv3 `sattr3` (returns `(Option<size>, Option<mtime_sec>)`).
+fn parse_sattr3(r: &mut XdrReader<'_>) -> Option<(Option<u64>, Option<i64>)> {
+    // mode
+    if r.read_u32()? != 0 {
+        let _ = r.read_u32()?;
+    }
+    // uid
+    if r.read_u32()? != 0 {
+        let _ = r.read_u32()?;
+    }
+    // gid
+    if r.read_u32()? != 0 {
+        let _ = r.read_u32()?;
+    }
+    // size
+    let size = if r.read_u32()? != 0 {
+        Some(r.read_u64()?)
+    } else {
+        None
+    };
+    // atime: 0 = DONT_CHANGE, 1 = SET_TO_SERVER_TIME, 2 = SET_TO_CLIENT_TIME
+    let atime_how = r.read_u32()?;
+    if atime_how == 2 {
+        let _ = r.read_u32()?;
+        let _ = r.read_u32()?;
+    }
+    // mtime
+    let mtime_how = r.read_u32()?;
+    let mtime = match mtime_how {
+        1 => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Some(now)
+        }
+        2 => {
+            let sec = r.read_u32()? as i64;
+            let _nsec = r.read_u32()?;
+            Some(sec)
+        }
+        _ => None,
+    };
+    Some((size, mtime))
+}
+
+fn read_rpc_record(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
+    let mut msg = Vec::new();
+    loop {
+        let mut hdr = [0u8; 4];
+        match stream.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && msg.is_empty() => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+        let word = u32::from_be_bytes(hdr);
+        let last_frag = (word & 0x8000_0000) != 0;
+        let len = (word & 0x7FFF_FFFF) as usize;
+        if len > 8 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "RPC fragment exceeds 8 MiB limit",
+            ));
+        }
+        let start = msg.len();
+        msg.resize(start + len, 0);
+        stream.read_exact(&mut msg[start..])?;
+        if last_frag {
+            return Ok(Some(msg));
+        }
+    }
+}
+
+fn write_rpc_record(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
+    let hdr = 0x8000_0000u32 | (payload.len() as u32);
+    stream.write_all(&hdr.to_be_bytes())?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn write_rpc_reply_header(w: &mut XdrWriter, xid: u32, accept_stat: u32) {
+    w.write_u32(xid);
+    w.write_u32(RPC_REPLY);
+    w.write_u32(MSG_ACCEPTED);
+    w.write_u32(0); // AUTH_NONE verifier flavor
+    w.write_u32(0); // verifier len
+    w.write_u32(accept_stat);
+}
+
+fn handle_mount_proc(proc_num: u32, r: &mut XdrReader<'_>, w: &mut XdrWriter) {
+    match proc_num {
+        0 => {} // NULL
+        1 => {
+            // MNT
+            let _dirpath = r.read_string();
+            w.write_u32(NFS3_OK); // MNT3_OK
+            w.write_fh(ROOT_INO);
+            w.write_u32(2); // auth_flavors count: AUTH_NONE (0), AUTH_SYS (1)
+            w.write_u32(0);
+            w.write_u32(1);
+        }
+        3 | 4 => {} // UMNT / UMNTALL
+        5 => {
+            // EXPORT
+            w.write_bool(true);
+            w.write_opaque(b"/");
+            w.write_bool(false); // no group restrictions
+            w.write_bool(false); // end of list
+        }
+        _ => {}
+    }
+}
+
+fn handle_nfs_proc<D: OpticalDevice>(
+    fs: &Arc<Mutex<OverlayFs<D>>>,
+    proc_num: u32,
+    r: &mut XdrReader<'_>,
+    w: &mut XdrWriter,
+    uid: u32,
+    gid: u32,
+) -> bool {
+    match proc_num {
+        0 => true, // NULL
+        1 => {
+            // GETATTR
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                return true;
+            };
+            let guard = fs.lock().unwrap();
+            match guard.getattr(ino) {
+                Ok(attr) => {
+                    w.write_u32(NFS3_OK);
+                    w.write_fattr3(&attr, uid, gid);
+                }
+                Err(e) => w.write_u32(vfs_err_to_nfs3(&e)),
+            }
+            true
+        }
+        2 => {
+            // SETATTR
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let Some((size, mtime)) = parse_sattr3(r) else {
+                return false;
+            };
+            // guard (sattrguard3)
+            if r.read_u32().unwrap_or(0) != 0 {
+                let _ = r.read_u32();
+                let _ = r.read_u32();
+            }
+            let mut guard = fs.lock().unwrap();
+            match guard.setattr(ino, size, mtime) {
+                Ok(attr) => {
+                    w.write_u32(NFS3_OK);
+                    w.write_wcc_data(Some(&attr), uid, gid);
+                }
+                Err(e) => {
+                    let post = guard.getattr(ino).ok();
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_wcc_data(post.as_ref(), uid, gid);
+                }
+            }
+            true
+        }
+        3 => {
+            // LOOKUP
+            let Some(dir_ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return true;
+            };
+            let Some(name) = r.read_string() else {
+                return false;
+            };
+            let guard = fs.lock().unwrap();
+            let dir_attr = guard.getattr(dir_ino).ok();
+            match guard.lookup(dir_ino, &name) {
+                Ok(attr) => {
+                    w.write_u32(NFS3_OK);
+                    w.write_fh(attr.ino);
+                    w.write_post_op_attr(Some(&attr), uid, gid);
+                    w.write_post_op_attr(dir_attr.as_ref(), uid, gid);
+                }
+                Err(e) => {
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_post_op_attr(dir_attr.as_ref(), uid, gid);
+                }
+            }
+            true
+        }
+        4 => {
+            // ACCESS
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return true;
+            };
+            let req = r.read_u32().unwrap_or(0x3F);
+            let guard = fs.lock().unwrap();
+            match guard.getattr(ino) {
+                Ok(attr) => {
+                    let allowed = if guard.is_read_only() {
+                        req & (0x01 | 0x02 | 0x20) // READ | LOOKUP | EXECUTE
+                    } else {
+                        req & 0x3F
+                    };
+                    w.write_u32(NFS3_OK);
+                    w.write_post_op_attr(Some(&attr), uid, gid);
+                    w.write_u32(allowed);
+                }
+                Err(e) => {
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_post_op_attr(None, uid, gid);
+                }
+            }
+            true
+        }
+        6 => {
+            // READ
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return true;
+            };
+            let Some(offset) = r.read_u64() else {
+                return false;
+            };
+            let Some(count) = r.read_u32() else {
+                return false;
+            };
+            let mut guard = fs.lock().unwrap();
+            match guard.read(ino, offset, (count as usize).min(1024 * 1024)) {
+                Ok(bytes) => {
+                    let attr = guard.getattr(ino).ok();
+                    let file_size = attr.map(|a| a.size).unwrap_or(0);
+                    let eof = offset.saturating_add(bytes.len() as u64) >= file_size;
+                    w.write_u32(NFS3_OK);
+                    w.write_post_op_attr(attr.as_ref(), uid, gid);
+                    w.write_u32(bytes.len() as u32);
+                    w.write_bool(eof);
+                    w.write_opaque(&bytes);
+                }
+                Err(e) => {
+                    let attr = guard.getattr(ino).ok();
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_post_op_attr(attr.as_ref(), uid, gid);
+                }
+            }
+            true
+        }
+        7 => {
+            // WRITE
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let Some(offset) = r.read_u64() else {
+                return false;
+            };
+            let Some(_count) = r.read_u32() else {
+                return false;
+            };
+            let Some(_stable) = r.read_u32() else {
+                return false;
+            };
+            let Some(data) = r.read_opaque() else {
+                return false;
+            };
+            let mut guard = fs.lock().unwrap();
+            match guard.write(ino, offset, data) {
+                Ok(written) => {
+                    let post = guard.getattr(ino).ok();
+                    w.write_u32(NFS3_OK);
+                    w.write_wcc_data(post.as_ref(), uid, gid);
+                    w.write_u32(written as u32);
+                    w.write_u32(2); // FILE_SYNC
+                    w.write_fixed(&WRITE_VERF);
+                }
+                Err(e) => {
+                    let post = guard.getattr(ino).ok();
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_wcc_data(post.as_ref(), uid, gid);
+                }
+            }
+            true
+        }
+        8 => {
+            // CREATE
+            let Some(dir_ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let Some(name) = r.read_string() else {
+                return false;
+            };
+            let Some(mode) = r.read_u32() else {
+                return false;
+            };
+            let sattr = match mode {
+                0 | 1 => parse_sattr3(r), // UNCHECKED / GUARDED
+                2 => {
+                    // EXCLUSIVE: 8-byte createverf3
+                    let _ = r.skip_bytes(8);
+                    Some((None, None))
+                }
+                _ => return false,
+            };
+            let Some((size_opt, mtime_opt)) = sattr else {
+                return false;
+            };
+
+            let mut guard = fs.lock().unwrap();
+            let res = match guard.create(dir_ino, &name) {
+                Ok(attr) => Ok(attr),
+                Err(VfsError::AlreadyExists) if mode == 0 => {
+                    // UNCHECKED allows opening/truncating existing file
+                    guard.lookup(dir_ino, &name)
+                }
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(mut attr) => {
+                    if size_opt.is_some() || mtime_opt.is_some() {
+                        if let Ok(updated) = guard.setattr(attr.ino, size_opt, mtime_opt) {
+                            attr = updated;
+                        }
+                    }
+                    let dir_post = guard.getattr(dir_ino).ok();
+                    w.write_u32(NFS3_OK);
+                    w.write_bool(true);
+                    w.write_fh(attr.ino);
+                    w.write_post_op_attr(Some(&attr), uid, gid);
+                    w.write_wcc_data(dir_post.as_ref(), uid, gid);
+                }
+                Err(e) => {
+                    let dir_post = guard.getattr(dir_ino).ok();
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_wcc_data(dir_post.as_ref(), uid, gid);
+                }
+            }
+            true
+        }
+        9 => {
+            // MKDIR
+            let Some(dir_ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let Some(name) = r.read_string() else {
+                return false;
+            };
+            let _ = parse_sattr3(r);
+            let mut guard = fs.lock().unwrap();
+            match guard.mkdir(dir_ino, &name) {
+                Ok(attr) => {
+                    let dir_post = guard.getattr(dir_ino).ok();
+                    w.write_u32(NFS3_OK);
+                    w.write_bool(true);
+                    w.write_fh(attr.ino);
+                    w.write_post_op_attr(Some(&attr), uid, gid);
+                    w.write_wcc_data(dir_post.as_ref(), uid, gid);
+                }
+                Err(e) => {
+                    let dir_post = guard.getattr(dir_ino).ok();
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_wcc_data(dir_post.as_ref(), uid, gid);
+                }
+            }
+            true
+        }
+        12 => {
+            // REMOVE
+            let Some(dir_ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let Some(name) = r.read_string() else {
+                return false;
+            };
+            let mut guard = fs.lock().unwrap();
+            match guard.unlink(dir_ino, &name) {
+                Ok(()) => {
+                    let dir_post = guard.getattr(dir_ino).ok();
+                    w.write_u32(NFS3_OK);
+                    w.write_wcc_data(dir_post.as_ref(), uid, gid);
+                }
+                Err(e) => {
+                    let dir_post = guard.getattr(dir_ino).ok();
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_wcc_data(dir_post.as_ref(), uid, gid);
+                }
+            }
+            true
+        }
+        13 => {
+            // RMDIR
+            let Some(dir_ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let Some(name) = r.read_string() else {
+                return false;
+            };
+            let mut guard = fs.lock().unwrap();
+            match guard.rmdir(dir_ino, &name) {
+                Ok(()) => {
+                    let dir_post = guard.getattr(dir_ino).ok();
+                    w.write_u32(NFS3_OK);
+                    w.write_wcc_data(dir_post.as_ref(), uid, gid);
+                }
+                Err(e) => {
+                    let dir_post = guard.getattr(dir_ino).ok();
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_wcc_data(dir_post.as_ref(), uid, gid);
+                }
+            }
+            true
+        }
+        14 => {
+            // RENAME
+            let Some(from_dir) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let Some(from_name) = r.read_string() else {
+                return false;
+            };
+            let Some(to_dir) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let Some(to_name) = r.read_string() else {
+                return false;
+            };
+            let mut guard = fs.lock().unwrap();
+            let rc = guard.rename(from_dir, &from_name, to_dir, &to_name);
+            let from_post = guard.getattr(from_dir).ok();
+            let to_post = guard.getattr(to_dir).ok();
+            match rc {
+                Ok(()) => w.write_u32(NFS3_OK),
+                Err(e) => w.write_u32(vfs_err_to_nfs3(&e)),
+            }
+            w.write_wcc_data(from_post.as_ref(), uid, gid);
+            w.write_wcc_data(to_post.as_ref(), uid, gid);
+            true
+        }
+        16 | 17 => {
+            // READDIR (16) and READDIRPLUS (17)
+            let is_plus = proc_num == 17;
+            let Some(dir_ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return true;
+            };
+            let Some(cookie) = r.read_u64() else {
+                return false;
+            };
+            let _ = r.skip_bytes(8); // cookieverf
+            let max_bytes = if is_plus {
+                let _dircount = r.read_u32().unwrap_or(8192);
+                r.read_u32().unwrap_or(32768) as usize
+            } else {
+                r.read_u32().unwrap_or(32768) as usize
+            };
+
+            let guard = fs.lock().unwrap();
+            let dir_attr = match guard.getattr(dir_ino) {
+                Ok(a) => a,
+                Err(e) => {
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_post_op_attr(None, uid, gid);
+                    return true;
+                }
+            };
+            let parent_attr = guard.lookup(dir_ino, "..").unwrap_or(dir_attr);
+            let children = match guard.readdir(dir_ino) {
+                Ok(list) => list,
+                Err(e) => {
+                    w.write_u32(vfs_err_to_nfs3(&e));
+                    w.write_post_op_attr(Some(&dir_attr), uid, gid);
+                    return true;
+                }
+            };
+
+            let mut all_entries: Vec<(u64, String, VAttr)> = Vec::with_capacity(children.len() + 2);
+            all_entries.push((dir_attr.ino, ".".into(), dir_attr));
+            all_entries.push((parent_attr.ino, "..".into(), parent_attr));
+            all_entries.extend(children);
+
+            w.write_u32(NFS3_OK);
+            w.write_post_op_attr(Some(&dir_attr), uid, gid);
+            w.write_fixed(&WRITE_VERF);
+
+            let start_idx = cookie as usize;
+            let mut eof = true;
+            let start_len = w.buf.len();
+            let budget = max_bytes.saturating_sub(256).max(512);
+
+            for (idx, (ino, name, attr)) in all_entries.iter().enumerate().skip(start_idx) {
+                let est = if is_plus {
+                    160 + name.len()
+                } else {
+                    40 + name.len()
+                };
+                if w.buf.len() - start_len + est > budget && idx > start_idx {
+                    eof = false;
+                    break;
+                }
+                w.write_bool(true); // value_follows
+                w.write_u64(*ino);
+                w.write_opaque(name.as_bytes());
+                w.write_u64((idx + 1) as u64); // next cookie
+                if is_plus {
+                    w.write_post_op_attr(Some(attr), uid, gid);
+                    w.write_bool(true);
+                    w.write_fh(*ino);
+                }
+            }
+            w.write_bool(false); // end of entry list
+            w.write_bool(eof);
+            true
+        }
+        18 => {
+            // FSSTAT
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return true;
+            };
+            let guard = fs.lock().unwrap();
+            let attr = guard.getattr(ino).ok();
+            let sf = guard.statfs();
+            w.write_u32(NFS3_OK);
+            w.write_post_op_attr(attr.as_ref(), uid, gid);
+            w.write_u64(sf.total_blocks * sf.block_size);
+            w.write_u64(sf.free_blocks * sf.block_size);
+            w.write_u64(sf.avail_blocks * sf.block_size);
+            w.write_u64(sf.total_files);
+            w.write_u64(sf.free_files);
+            w.write_u64(sf.free_files);
+            w.write_u32(0); // invarsec
+            true
+        }
+        19 => {
+            // FSINFO
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return true;
+            };
+            let guard = fs.lock().unwrap();
+            let attr = guard.getattr(ino).ok();
+            w.write_u32(NFS3_OK);
+            w.write_post_op_attr(attr.as_ref(), uid, gid);
+            w.write_u32(65_536); // rtmax
+            w.write_u32(65_536); // rtpref
+            w.write_u32(4_096);  // rtmult
+            w.write_u32(65_536); // wtmax
+            w.write_u32(65_536); // wtpref
+            w.write_u32(4_096);  // wtmult
+            w.write_u32(8_192);  // dtpref
+            w.write_u64(4 * 1024 * 1024 * 1024); // maxfilesize (4 GiB)
+            w.write_u32(1); // time_delta.seconds
+            w.write_u32(0); // time_delta.nseconds
+            w.write_u32(0x0018); // FSF3_HOMOGENEOUS | FSF3_CANSETTIME
+            true
+        }
+        20 => {
+            // PATHCONF
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_post_op_attr(None, uid, gid);
+                return true;
+            };
+            let guard = fs.lock().unwrap();
+            let attr = guard.getattr(ino).ok();
+            w.write_u32(NFS3_OK);
+            w.write_post_op_attr(attr.as_ref(), uid, gid);
+            w.write_u32(32_767); // linkmax
+            w.write_u32(255);    // name_max
+            w.write_bool(true);  // no_trunc
+            w.write_bool(true);  // chown_restricted
+            w.write_bool(false); // case_insensitive
+            w.write_bool(true);  // case_preserving
+            true
+        }
+        21 => {
+            // COMMIT
+            let Some(ino) = r.read_fh() else {
+                w.write_u32(NFS3ERR_STALE);
+                w.write_wcc_data(None, uid, gid);
+                return true;
+            };
+            let _offset = r.read_u64();
+            let _count = r.read_u32();
+            let guard = fs.lock().unwrap();
+            let post = guard.getattr(ino).ok();
+            w.write_u32(NFS3_OK);
+            w.write_wcc_data(post.as_ref(), uid, gid);
+            w.write_fixed(&WRITE_VERF);
+            true
+        }
+        _ => {
+            w.write_u32(NFS3ERR_NOTSUPP);
+            true
+        }
+    }
+}
+
+fn current_uid_gid() -> (u32, u32) {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+        fn getgid() -> u32;
+    }
+    unsafe { (getuid(), getgid()) }
+}
+
+fn serve_connection<D: OpticalDevice>(
+    mut stream: TcpStream,
+    fs: Arc<Mutex<OverlayFs<D>>>,
+    stop: Arc<AtomicBool>,
+) {
+    // On macOS/BSD, accept() inherits O_NONBLOCK from a non-blocking TcpListener!
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let (uid, gid) = current_uid_gid();
+
+    let debug = std::env::var_os("MACUDF_NFS_DEBUG").is_some();
+    while !stop.load(Ordering::Relaxed) {
+        let req = match read_rpc_record(&mut stream) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        };
+
+        let mut r = XdrReader::new(&req);
+        let (Some(xid), Some(msg_type)) = (r.read_u32(), r.read_u32()) else {
+            break;
+        };
+        if msg_type != RPC_CALL {
+            continue;
+        }
+        let (Some(_rpc_ver), Some(prog), Some(_vers), Some(proc_num)) =
+            (r.read_u32(), r.read_u32(), r.read_u32(), r.read_u32())
+        else {
+            break;
+        };
+        // Skip credential & verifier auth blobs
+        let _cred_flavor = r.read_u32();
+        let _ = r.skip_opaque();
+        let _verf_flavor = r.read_u32();
+        let _ = r.skip_opaque();
+
+        let mut w = XdrWriter::new();
+        match prog {
+            PROG_MOUNT => {
+                write_rpc_reply_header(&mut w, xid, SUCCESS);
+                handle_mount_proc(proc_num, &mut r, &mut w);
+            }
+            PROG_NFS => {
+                write_rpc_reply_header(&mut w, xid, SUCCESS);
+                let ok = handle_nfs_proc(&fs, proc_num, &mut r, &mut w, uid, gid);
+                if !ok {
+                    w.buf.clear();
+                    write_rpc_reply_header(&mut w, xid, GARBAGE_ARGS);
+                }
+            }
+            _ => {
+                let _ = PROC_UNAVAIL;
+                write_rpc_reply_header(&mut w, xid, PROG_UNAVAIL);
+            }
+        }
+        if debug {
+            let status_word = if w.buf.len() >= 28 {
+                u32::from_be_bytes(w.buf[24..28].try_into().unwrap())
+            } else {
+                0
+            };
+            eprintln!("[nfs3] prog={prog} proc={proc_num} reply_len={} status={status_word}", w.buf.len());
+        }
+        if write_rpc_record(&mut stream, &w.buf).is_err() {
+            break;
+        }
+    }
+}
+
+pub struct Nfs3MountHandle {
+    mountpoint: PathBuf,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+    unmounted: bool,
+}
+
+impl Nfs3MountHandle {
+    pub fn start_server_only<D: OpticalDevice + Send + 'static>(
+        fs: Arc<Mutex<OverlayFs<D>>>,
+    ) -> Result<(u16, Arc<AtomicBool>, JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let accept_thread = thread::Builder::new()
+            .name("macudf-nfs3-accept".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _addr)) => {
+                            let fs_clone = Arc::clone(&fs);
+                            let stop_conn = Arc::clone(&stop_bg);
+                            let _ = thread::Builder::new()
+                                .name("macudf-nfs3-conn".into())
+                                .spawn(move || serve_connection(stream, fs_clone, stop_conn));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok((port, stop, accept_thread))
+    }
+
+    pub fn mount<D: OpticalDevice + Send + 'static>(
+        fs: Arc<Mutex<OverlayFs<D>>>,
+        mountpoint: &Path,
+    ) -> Result<Self> {
+        let (port, stop, accept_thread) = Self::start_server_only(fs)?;
+
+        let opts = format!(
+            "vers=3,tcp,port={port},mountport={port},nolocks,noac,nfc,soft,intr,rsize=65536,wsize=65536"
+        );
+        let output = Command::new("/sbin/mount_nfs")
+            .args(["-o", &opts, "127.0.0.1:/"])
+            .arg(mountpoint)
+            .output()?;
+
+        if !output.status.success() {
+            stop.store(true, Ordering::Relaxed);
+            let _ = accept_thread.join();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(MountError::MountFailed(format!(
+                "mount_nfs exited with {}: {}",
+                output.status, stderr
+            )));
+        }
+
+        Ok(Self {
+            mountpoint: mountpoint.to_path_buf(),
+            port,
+            stop,
+            accept_thread: Some(accept_thread),
+            unmounted: false,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn unmount(&mut self) -> Result<()> {
+        if self.unmounted {
+            return Ok(());
+        }
+        self.unmounted = true;
+        let ok = Command::new("/usr/sbin/diskutil")
+            .args(["unmount"])
+            .arg(&self.mountpoint)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = Command::new("/usr/sbin/diskutil")
+                .args(["unmount", "force"])
+                .arg(&self.mountpoint)
+                .output();
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.accept_thread.take() {
+            let _ = t.join();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Nfs3MountHandle {
+    fn drop(&mut self) {
+        let _ = self.unmount();
+    }
+}

@@ -1,0 +1,22 @@
+# Build outputs
+/target/
+/build/
+/dist/
+/app/MacUDFApp/.build/
+/app/MacUDFApp/.swiftpm/
+
+# macOS & editor artifacts
+.DS_Store
+**/.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Test disc images & logs
+*.img
+*.iso
+*.udf
+*.dmg
+*.sha256
+*.log

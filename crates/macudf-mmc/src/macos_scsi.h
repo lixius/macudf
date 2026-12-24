@@ -1,0 +1,75 @@
+#ifndef MACUDF_MACOS_SCSI_H
+#define MACUDF_MACOS_SCSI_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct MacOpticalDriveInfo {
+    uint64_t registry_entry_id;
+    char vendor[64];
+    char product[64];
+    char revision[32];
+    char bsd_name[64];
+    int32_t has_media;
+    int32_t is_mounted;
+    int32_t exclusive_available;
+} MacOpticalDriveInfo;
+
+typedef struct MacScsiHandle MacScsiHandle;
+
+/* Direction constants matching SCSI transfer direction */
+#define MACUDF_SCSI_DIR_NONE 0
+#define MACUDF_SCSI_DIR_READ 1
+#define MACUDF_SCSI_DIR_WRITE 2
+
+/* Enumerate all optical drives (IOSCSIMultimediaCommandsDevice).
+ * Returns number of drives written (up to max_count), or negative on error. */
+int32_t macudf_list_drives(MacOpticalDriveInfo *out_drives, size_t max_count);
+
+/* Open a drive by its IORegistry entry ID.
+ * If unmount_first != 0, unmounts any BSD volumes belonging to this drive via DiskArbitration.
+ * Returns NULL on failure and writes error code / message to err_out / err_msg. */
+MacScsiHandle *macudf_open_drive(
+    uint64_t registry_entry_id,
+    int32_t unmount_first,
+    int32_t *io_return_out,
+    char *err_msg,
+    size_t err_msg_len
+);
+
+/* Execute a raw SCSI CDB synchronously.
+ * Returns 0 on IOKit transport success (check scsi_status_out for CHECK CONDITION etc.),
+ * or non-zero IOReturn on transport/IOKit error. */
+int32_t macudf_exec_cdb(
+    MacScsiHandle *handle,
+    const uint8_t *cdb,
+    uint8_t cdb_len,
+    uint8_t *data_buf,
+    uint64_t data_len,
+    uint8_t direction,
+    uint32_t timeout_ms,
+    uint8_t *sense_buf,
+    size_t sense_buf_len,
+    uint8_t *scsi_status_out,
+    uint8_t *service_response_out,
+    uint64_t *transferred_out
+);
+
+/* Release exclusive access and free handle. */
+void macudf_close_drive(MacScsiHandle *handle);
+
+/* Start/stop a DiskArbitration mount-approval blocker for optical media (CD/DVD/BD)
+ * so macOS does not spawn `/sbin/mount_udf` on open/unclosed optical discs managed by MacUDF. */
+typedef struct MacMountBlocker MacMountBlocker;
+MacMountBlocker *macudf_start_optical_mount_blocker(void);
+void macudf_stop_optical_mount_blocker(MacMountBlocker *blocker);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MACUDF_MACOS_SCSI_H */

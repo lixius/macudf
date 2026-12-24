@@ -1,0 +1,531 @@
+import AppKit
+import Darwin
+import Foundation
+import ServiceManagement
+import UniformTypeIdentifiers
+
+/// Low-level POSIX Unix Domain Socket request/response transport to `macudf daemon`.
+enum UnixSocketRPC {
+    static func send(socketPath: String, jsonLine: String) throws -> Data {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "socket() failed: \(errno)"
+            ])
+        }
+        defer { Darwin.close(fd) }
+
+        var tv = timeval(tv_sec: 120, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let bytes = Array(socketPath.utf8)
+        guard bytes.count < maxLen else {
+            throw NSError(domain: "MacUDF", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Socket path too long"
+            ])
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (i, b) in bytes.enumerated() {
+                raw[i] = b
+            }
+            raw[bytes.count] = 0
+        }
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else {
+            throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
+                NSLocalizedDescriptionKey: "Cannot connect to macudf daemon (\(socketPath))"
+            ])
+        }
+
+        let payload = (jsonLine + "\n").data(using: .utf8)!
+        try payload.withUnsafeBytes { rawBuf in
+            var sent = 0
+            while sent < rawBuf.count {
+                let n = Darwin.write(fd, rawBuf.baseAddress!.advanced(by: sent), rawBuf.count - sent)
+                if n <= 0 {
+                    throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
+                        NSLocalizedDescriptionKey: "write() to daemon failed"
+                    ])
+                }
+                sent += n
+            }
+        }
+
+        var response = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n < 0 {
+                throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
+                    NSLocalizedDescriptionKey: "read() from daemon failed"
+                ])
+            }
+            if n == 0 { break }
+            response.append(chunk, count: n)
+            if chunk[0..<n].contains(0x0A) { break }
+        }
+        return response
+    }
+}
+
+@MainActor
+final class MacUDFController: ObservableObject {
+    @Published var status: DaemonStatus?
+    @Published var probeInfo: ProbeResponse?
+    @Published var isBusy: Bool = false
+    @Published var busyLabel: String = ""
+    @Published var localProgressPhase: String = ""
+    @Published var localProgressDone: UInt64 = 0
+    @Published var localProgressTotal: UInt64 = 0
+    @Published var dismissInstallPrompt: Bool = false
+    @Published var errorBanner: String?
+    @Published var infoBanner: String?
+    @Published var backendPref: BackendPreference = .auto
+    @Published var autoSyncSecs: UInt64 = 15
+    @Published var autoMount: Bool = true
+    @Published var launchAtLogin: Bool = false
+    @Published var formatLabel: String = "MACUDF_DISC"
+    @Published var showLogs: Bool = false
+
+    let socketPath: String = MacUDFController.defaultSocketPath()
+    private var daemonProcess: Process?
+    private var pollTimer: Timer?
+    private var lastKnownMountpoint: String?
+
+    private static func defaultSocketPath() -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidate = (home as NSString).appendingPathComponent("Library/Caches/MacUDF/daemon.sock")
+        if candidate.utf8.count <= 96 {
+            return candidate
+        }
+        return "/tmp/macudf-\(getuid()).sock"
+    }
+
+    init() {
+        launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        startDaemonIfNeeded()
+        startPolling()
+    }
+
+    private func locateDaemonBinary() -> URL? {
+        let fm = FileManager.default
+        // 1. Inside MacUDF.app/Contents/MacOS/macudf (bundled helper)
+        if let exeDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            let bundled = exeDir.appendingPathComponent("macudf")
+            if fm.isExecutableFile(atPath: bundled.path) {
+                return bundled
+            }
+        }
+        // 2. Development workspace fallback (release then debug)
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        let candidates = [
+            cwd.appendingPathComponent("target/release/macudf"),
+            cwd.appendingPathComponent("target/debug/macudf"),
+            cwd.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("target/release/macudf"),
+            cwd.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("target/debug/macudf"),
+        ]
+        for url in candidates {
+            if fm.isExecutableFile(atPath: url.path) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    func startDaemonIfNeeded() {
+        // Check if an existing daemon is already reachable
+        if (try? UnixSocketRPC.send(socketPath: socketPath, jsonLine: #"{"cmd":"status"}"#)) != nil {
+            return
+        }
+        guard let bin = locateDaemonBinary() else {
+            errorBanner = "找不到 macudf 后台引擎可执行文件，请先运行 scripts/build_app.sh"
+            return
+        }
+        let proc = Process()
+        proc.executableURL = bin
+        proc.arguments = ["daemon", "--socket", socketPath]
+        do {
+            try proc.run()
+            daemonProcess = proc
+        } catch {
+            errorBanner = "启动 macudf 引擎失败: \(error.localizedDescription)"
+        }
+    }
+
+    private func startPolling() {
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshStatus()
+            }
+        }
+        Task { await refreshStatus() }
+    }
+
+    func refreshStatus() async {
+        let sock = socketPath
+        let result = await Task.detached { () -> Result<DaemonStatus, Error> in
+            do {
+                let data = try UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"status"}"#)
+                let decoded = try JSONDecoder().decode(DaemonStatus.self, from: data)
+                return .success(decoded)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let st):
+            let prevMount = lastKnownMountpoint
+            status = st
+            if let am = st.autoMount {
+                autoMount = am
+            }
+            if let act = st.active {
+                lastKnownMountpoint = act.mountpoint
+                let s = act.autoSyncSecs
+                if s == 0 || s == 5 || s == 15 {
+                    autoSyncSecs = s
+                } else {
+                    autoSyncSecs = s < 10 ? 5 : 15
+                }
+                // Automatically open Finder when a disc gets auto-mounted on insert
+                if prevMount == nil && !isBusy {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: act.mountpoint))
+                }
+            } else {
+                lastKnownMountpoint = nil
+            }
+            if let err = st.lastError, !err.isEmpty {
+                errorBanner = err
+            }
+        case .failure:
+            // Daemon may still be starting up
+            break
+        }
+    }
+
+    func probeDrive(index: Int = 0) {
+        runAction("正在探测光盘...") { sock in
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                jsonLine: #"{"cmd":"probe_drive","drive_index":\#(index)}"#
+            )
+            let resp = try JSONDecoder().decode(ProbeResponse.self, from: data)
+            await MainActor.run {
+                self.probeInfo = resp
+                if !resp.ok {
+                    self.errorBanner = resp.error ?? "探测光盘失败"
+                }
+            }
+        }
+    }
+
+    func formatBlankDisc(index: Int = 0) {
+        let safeLabel = formatLabel
+            .replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: "\"", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = safeLabel.isEmpty ? "MACUDF_DISC" : safeLabel
+        runAction("正在格式化空白盘为 UDF 2.01...") { sock in
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                jsonLine: #"{"cmd":"format","drive_index":\#(index),"label":"\#(label)"}"#
+            )
+            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            await MainActor.run {
+                if !resp.ok {
+                    self.errorBanner = resp.error ?? "格式化失败"
+                } else {
+                    self.probeInfo = nil
+                }
+            }
+            await self.refreshStatus()
+        }
+    }
+
+    func mountDrive(index: Int = 0) {
+        let backend = backendPref.rawValue
+        let syncSecs = autoSyncSecs
+        runAction("正在挂载光盘...") { sock in
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                jsonLine: #"{"cmd":"mount","drive_index":\#(index),"backend":"\#(backend)","auto_sync_secs":\#(syncSecs)}"#
+            )
+            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            await MainActor.run {
+                if resp.ok {
+                    self.status = resp
+                    self.errorBanner = nil
+                    if let mp = resp.active?.mountpoint {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: mp))
+                    }
+                } else {
+                    self.errorBanner = resp.error ?? "挂载失败"
+                }
+            }
+        }
+    }
+
+    func syncNow() {
+        runAction("正在刻录同步到光盘...") { sock in
+            let data = try UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"sync"}"#)
+            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            await MainActor.run {
+                if resp.ok {
+                    self.status = resp
+                    self.errorBanner = nil
+                } else {
+                    self.errorBanner = resp.error ?? "刻录同步失败"
+                }
+            }
+        }
+    }
+
+    func updateAutoSync(secs: UInt64) {
+        autoSyncSecs = secs
+        guard status?.active != nil else { return }
+        let sock = socketPath
+        Task.detached {
+            _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"set_auto_sync","secs":\#(secs)}"#)
+        }
+    }
+
+    func setAutoMount(_ enabled: Bool) {
+        autoMount = enabled
+        let sock = socketPath
+        Task.detached {
+            _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"set_auto_mount","enabled":\#(enabled)}"#)
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            errorBanner = nil
+        } catch {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            errorBanner = "开机自启设置失败（请确保应用位于 /Applications 目录中）: \(error.localizedDescription)"
+        }
+    }
+
+    func unmount(closeSession: Bool, eject: Bool) {
+        let label = closeSession ? "正在同步并关闭会话弹出..." : (eject ? "正在同步并弹出光盘..." : "正在同步并卸载...")
+        runAction(label) { sock in
+            let cmd = #"{"cmd":"unmount","sync_first":true,"close_session":\#(closeSession),"finalize":false,"eject":\#(eject)}"#
+            let data = try UnixSocketRPC.send(socketPath: sock, jsonLine: cmd)
+            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            await MainActor.run {
+                if resp.ok {
+                    self.status = resp
+                    self.probeInfo = nil
+                    self.errorBanner = nil
+                } else {
+                    self.errorBanner = resp.error ?? "卸载失败"
+                }
+            }
+            await self.refreshStatus()
+        }
+    }
+
+    func openInFinder() {
+        if let mp = status?.active?.mountpoint {
+            NSWorkspace.shared.open(URL(fileURLWithPath: mp))
+        }
+    }
+
+    func registerMacFuseExtension() {
+        runAction("正在注册 macFUSE 5 FSKit 扩展...") { sock in
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                jsonLine: #"{"cmd":"register_macfuse"}"#
+            )
+            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            await MainActor.run {
+                if resp.ok {
+                    self.status = resp
+                    self.errorBanner = nil
+                    if resp.macfuse5State == "ready" {
+                        self.infoBanner = "macFUSE 5 FSKit 扩展已就绪！建议到「系统设置 → 登录项与扩展 → 文件系统扩展」确认开关已开启。"
+                    } else {
+                        self.infoBanner = "注册命令已执行。请点「打开扩展设置」开启 macFUSE 开关；若仍未出现，请重启一次 Mac 即可生效。"
+                    }
+                } else {
+                    self.errorBanner = resp.error ?? "注册 macFUSE 5 扩展失败"
+                }
+            }
+        }
+    }
+
+    func openExtensionSettings() {
+        let urls = [
+            "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+            "x-apple.systempreferences:com.apple.ExtensionsPreferences",
+        ]
+        for u in urls {
+            if let url = URL(string: u), NSWorkspace.shared.open(url) {
+                return
+            }
+        }
+    }
+
+    func openMacFuseWebsite() {
+        NSWorkspace.shared.open(macFuseOfficialWebsiteURL)
+    }
+
+    func installMacFuseOnline() {
+        guard !isBusy else { return }
+        isBusy = true
+        busyLabel = "正在准备安装 macFUSE 5..."
+        localProgressPhase = "正在查询 macFUSE 5 官方最新版本..."
+        localProgressDone = 0
+        localProgressTotal = 0
+        errorBanner = nil
+        infoBanner = nil
+
+        let sock = socketPath
+        let reportProgress: @Sendable (String, UInt64, UInt64) -> Void = { [weak self] phase, done, total in
+            let target = self
+            Task { @MainActor in
+                target?.localProgressPhase = phase
+                target?.localProgressDone = done
+                target?.localProgressTotal = total
+            }
+        }
+        Task { [weak self] in
+            let result: Result<String, Error> = await Task.detached { () -> Result<String, Error> in
+                do {
+                    let installedVersion = try await MacFuseInstaller.installLatestOnline(onProgress: reportProgress)
+                    reportProgress("正在注册 macFUSE 5 FSKit 扩展...", 0, 0)
+                    _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"register_macfuse"}"#)
+                    _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"refresh_macfuse"}"#)
+                    return .success(installedVersion)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard let self else { return }
+            self.localProgressPhase = ""
+            self.localProgressDone = 0
+            self.localProgressTotal = 0
+            self.isBusy = false
+            self.busyLabel = ""
+
+            switch result {
+            case .success(let ver):
+                self.infoBanner = "\(ver) 安装并注册完成！重启一次 Mac 后即可自动启用原生 FSKit 模式（重启前可继续使用内置 NFSv3）。"
+                await self.refreshStatus()
+            case .failure(let err):
+                self.errorBanner = err.localizedDescription
+            }
+        }
+    }
+
+    func installMacFuseFromLocalPicker() {
+        guard !isBusy else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "选择已下载的 macFUSE 5 官方安装包（.dmg 或 .pkg）"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = []
+        if let dmg = UTType(filenameExtension: "dmg") { types.append(dmg) }
+        if let pkg = UTType(filenameExtension: "pkg") { types.append(pkg) }
+        panel.allowedContentTypes = types
+
+        guard panel.runModal() == .OK, let selectedURL = panel.url else {
+            return
+        }
+
+        isBusy = true
+        busyLabel = "正在校验并安装本地 macFUSE 5 安装包..."
+        localProgressPhase = "正在校验官方 Apple 开发者签名..."
+        localProgressDone = 0
+        localProgressTotal = 0
+        errorBanner = nil
+        infoBanner = nil
+
+        let sock = socketPath
+        let reportProgress: @Sendable (String, UInt64, UInt64) -> Void = { [weak self] phase, done, total in
+            let target = self
+            Task { @MainActor in
+                target?.localProgressPhase = phase
+                target?.localProgressDone = done
+                target?.localProgressTotal = total
+            }
+        }
+        Task { [weak self] in
+            let outcome: Error? = await Task.detached { () -> Error? in
+                do {
+                    try MacFuseInstaller.installFromLocalFile(fileURL: selectedURL, onProgress: reportProgress)
+                    reportProgress("正在注册 macFUSE 5 FSKit 扩展...", 0, 0)
+                    _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"register_macfuse"}"#)
+                    _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"refresh_macfuse"}"#)
+                    return nil
+                } catch {
+                    return error
+                }
+            }.value
+
+            guard let self else { return }
+            self.localProgressPhase = ""
+            self.localProgressDone = 0
+            self.localProgressTotal = 0
+            self.isBusy = false
+            self.busyLabel = ""
+
+            if let err = outcome {
+                self.errorBanner = err.localizedDescription
+            } else {
+                self.infoBanner = "macFUSE 5 安装并注册完成！重启一次 Mac 后即可自动启用原生 FSKit 模式（重启前可继续使用内置 NFSv3）。"
+                await self.refreshStatus()
+            }
+        }
+    }
+
+    func shutdownAndQuit() {
+        let sock = socketPath
+        _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"shutdown"}"#)
+        daemonProcess?.terminate()
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func runAction(_ label: String, work: @escaping @Sendable (String) async throws -> Void) {
+        guard !isBusy else { return }
+        isBusy = true
+        busyLabel = label
+        errorBanner = nil
+        let sock = socketPath
+        Task {
+            let outcome: Error? = await Task.detached { () -> Error? in
+                do {
+                    try await work(sock)
+                    return nil
+                } catch {
+                    return error
+                }
+            }.value
+            if let error = outcome {
+                errorBanner = error.localizedDescription
+            }
+            isBusy = false
+            busyLabel = ""
+        }
+    }
+}
