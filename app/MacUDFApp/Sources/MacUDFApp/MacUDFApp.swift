@@ -1,91 +1,103 @@
 import AppKit
+import Combine
 import SwiftUI
 
-/// Keeps macOS `MenuBarExtra(.window)` top edge pinned right beneath the menu bar
-/// whenever SwiftUI dynamically resizes content (e.g. Mounted -> Unmounted or expanding logs).
-private struct MenuBarWindowTopAnchor: NSViewRepresentable {
-    let layoutKey: String
+/// Native AppKit menu bar controller using `NSStatusItem` + `NSPopover`.
+/// Unlike SwiftUI `MenuBarExtra(.window)` (whose top edge drifts downward when dynamic content shrinks),
+/// `NSPopover` anchored to `.minY` of the status bar button always keeps its top edge glued directly
+/// beneath the menu bar icon across every expand/collapse transition.
+@MainActor
+final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
+    let controller = MacUDFController()
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private var cancellables = Set<AnyCancellable>()
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async { [weak view] in
-            context.coordinator.pinWindow(view?.window)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            updateStatusButton(active: controller.status?.active)
         }
-        return view
-    }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { [weak nsView] in
-            context.coordinator.pinWindow(nsView?.window)
-        }
-    }
-
-    @MainActor
-    final class Coordinator {
-        private var anchoredMaxY: CGFloat?
-
-        func pinWindow(_ window: NSWindow?) {
-            guard let window else { return }
-            let screenTop = (window.screen ?? NSScreen.main)?.visibleFrame.maxY
-            // Capture the highest top edge when the popover first appears directly under the menu bar.
-            if let currentTop = anchoredMaxY {
-                let targetMaxY = screenTop.map { min(currentTop, $0) } ?? currentTop
-                let curFrame = window.frame
-                if abs(curFrame.maxY - targetMaxY) > 1.0 {
-                    var next = curFrame
-                    next.origin.y = targetMaxY - next.height
-                    window.setFrame(next, display: true, animate: false)
-                }
-            } else {
-                anchoredMaxY = screenTop.map { max(window.frame.maxY, $0 - 6) } ?? window.frame.maxY
-                if let targetMaxY = anchoredMaxY, abs(window.frame.maxY - targetMaxY) > 1.0 {
-                    var next = window.frame
-                    next.origin.y = targetMaxY - next.height
-                    window.setFrame(next, display: true, animate: false)
-                }
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        let rootView = PopoverContentView(controller: controller) { [weak self] newHeight in
+            DispatchQueue.main.async {
+                self?.updatePopoverHeight(newHeight)
             }
+        }
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = [.preferredContentSize]
+        pop.contentViewController = hosting
+        pop.contentSize = NSSize(width: 380, height: 340)
+        popover = pop
+
+        controller.$status
+            .receive(on: RunLoop.main)
+            .sink { [weak self] st in
+                self?.updateStatusButton(active: st?.active)
+            }
+            .store(in: &cancellables)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        let sock = controller.socketPath
+        _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"shutdown"}"#)
+    }
+
+    private func updateStatusButton(active: ActiveMountInfo?) {
+        guard let button = statusItem?.button else { return }
+        let symbolName: String
+        let titleText: String
+        if let act = active {
+            symbolName = act.isSyncing ? "arrow.triangle.2.circlepath.circle.fill" : "opticaldisc.fill"
+            titleText = act.dirtyCount > 0 ? " \(act.dirtyCount)" : ""
+        } else {
+            symbolName = "opticaldisc"
+            titleText = ""
+        }
+        let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MacUDF")?
+            .withSymbolConfiguration(cfg)
+        img?.isTemplate = true
+        button.image = img
+        button.imagePosition = titleText.isEmpty ? .imageOnly : .imageLeading
+        button.title = titleText
+    }
+
+    private func updatePopoverHeight(_ height: CGFloat) {
+        let clamped = max(200, min(ceil(height), 760))
+        if abs(popover.contentSize.height - clamped) > 0.5 {
+            popover.contentSize = NSSize(width: 380, height: clamped)
+        }
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+            Task { await controller.refreshStatus() }
         }
     }
 }
 
 @main
 struct MacUDFApp: App {
-    @StateObject private var controller = MacUDFController()
+    @NSApplicationDelegateAdaptor(MenuBarAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra {
-            PopoverContentView(controller: controller)
-                .frame(width: 380)
-                .fixedSize(horizontal: false, vertical: true)
-                .background(Color(nsColor: .windowBackgroundColor))
-                .background(
-                    MenuBarWindowTopAnchor(
-                        layoutKey: "\(controller.status?.active != nil)-\(controller.status?.macfuse5State ?? "")-\(controller.dismissInstallPrompt)-\(controller.status?.detectedBlank != nil)-\(controller.showLogs)-\(controller.status?.active?.dirtyCount ?? 0)-\(controller.probeInfo?.ok ?? false)-\(controller.errorBanner != nil)-\(controller.infoBanner != nil)-\(controller.isBusy)-\(controller.status?.active?.isSyncing ?? false)"
-                    )
-                )
-        } label: {
-            MenuBarIconLabel(controller: controller)
-        }
-        .menuBarExtraStyle(.window)
-    }
-}
-
-struct MenuBarIconLabel: View {
-    @ObservedObject var controller: MacUDFController
-
-    var body: some View {
-        HStack(spacing: 3) {
-            if let act = controller.status?.active {
-                Image(systemName: act.isSyncing ? "arrow.triangle.2.circlepath.circle.fill" : "opticaldisc.fill")
-                if act.dirtyCount > 0 {
-                    Text("\(act.dirtyCount)")
-                        .font(.caption2.monospacedDigit())
-                }
-            } else {
-                Image(systemName: "opticaldisc")
-            }
+        Settings {
+            EmptyView()
         }
     }
 }
@@ -114,6 +126,7 @@ private struct CardContainer<Content: View>: View {
 
 struct PopoverContentView: View {
     @ObservedObject var controller: MacUDFController
+    var onHeightChange: ((CGFloat) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -337,6 +350,13 @@ struct PopoverContentView: View {
             }
         }
         .padding(16)
+        .frame(width: 380)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { newHeight in
+            onHeightChange?(newHeight)
+        }
     }
 }
 

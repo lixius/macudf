@@ -472,7 +472,7 @@ int32_t macudf_fuse3_run_loop(MacFuse3Session *session) {
 }
 
 void macudf_fuse3_stop(MacFuse3Session *session) {
-    if (!session || !session->fuse) return;
+    if (!session || !session->fuse || !session->p_exit) return;
     session->p_exit(session->fuse);
 }
 
@@ -480,10 +480,14 @@ void macudf_fuse3_destroy(MacFuse3Session *session) {
     if (!session) return;
     if (session->fuse) {
         if (session->mounted) {
-            session->p_unmount(session->fuse);
+            if (session->p_unmount) {
+                session->p_unmount(session->fuse);
+            }
             session->mounted = 0;
         }
-        session->p_destroy(session->fuse);
+        if (session->p_destroy) {
+            session->p_destroy(session->fuse);
+        }
         session->fuse = NULL;
     }
     if (session->dl) {

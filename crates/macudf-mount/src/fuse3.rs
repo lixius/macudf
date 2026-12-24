@@ -587,7 +587,6 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
                 let s = send_sess;
                 unsafe {
                     macudf_fuse3_run_loop(s.0);
-                    macudf_fuse3_destroy(s.0);
                 }
                 loop_exited_bg.store(true, Ordering::SeqCst);
             })?;
@@ -614,8 +613,10 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
                 .args(["unmount", "force"])
                 .arg(mountpoint)
                 .output();
-            unsafe {
-                macudf_fuse3_stop(sess_addr as *mut MacFuse3Session);
+            if !loop_exited.load(Ordering::SeqCst) {
+                unsafe {
+                    macudf_fuse3_stop(sess_addr as *mut MacFuse3Session);
+                }
             }
             // Wait briefly for loop exit, but NEVER deadlock daemon if FSKit socket is stalled!
             let wait_until = Instant::now() + Duration::from_secs(2);
@@ -624,8 +625,11 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
             }
             if loop_exited.load(Ordering::SeqCst) {
                 let _ = loop_thread.join();
+                unsafe {
+                    macudf_fuse3_destroy(sess_addr as *mut MacFuse3Session);
+                }
             } else {
-                // Keep ctx alive by leaking on rare stuck-mount fallback so background thread never UAFs
+                // Keep ctx & session alive on rare stuck-mount fallback so background thread never UAFs
                 std::mem::forget(ctx_box);
             }
             return Err(MountError::MountFailed(format!(
@@ -649,22 +653,35 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
             return Ok(());
         }
         self.unmounted = true;
-        // On macFUSE 5 (FSKit), `diskutil unmount` cleanly triggers kernel VFS detach and wakes fuse_loop.
-        let ok = Command::new("/usr/sbin/diskutil")
-            .args(["unmount"])
-            .arg(&self.mountpoint)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !ok {
-            let _ = Command::new("/usr/sbin/diskutil")
-                .args(["unmount", "force"])
+
+        // 1. On macFUSE 5 (FSKit), `diskutil unmount` cleanly triggers kernel VFS detach and wakes fuse_loop.
+        if !self.loop_exited.load(Ordering::SeqCst) {
+            let ok = Command::new("/usr/sbin/diskutil")
+                .args(["unmount"])
                 .arg(&self.mountpoint)
-                .output();
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !ok {
+                let _ = Command::new("/usr/sbin/diskutil")
+                    .args(["unmount", "force"])
+                    .arg(&self.mountpoint)
+                    .output();
+            }
         }
-        unsafe {
-            macudf_fuse3_stop(self.session_ptr as *mut MacFuse3Session);
+
+        // 2. Give fuse_loop a moment to exit naturally from kernel unmount; only invoke fuse_exit if still running.
+        let brief_wait = Instant::now() + Duration::from_millis(500);
+        while !self.loop_exited.load(Ordering::SeqCst) && Instant::now() < brief_wait {
+            thread::sleep(Duration::from_millis(25));
         }
+        if !self.loop_exited.load(Ordering::SeqCst) && self.session_ptr != 0 {
+            unsafe {
+                macudf_fuse3_stop(self.session_ptr as *mut MacFuse3Session);
+            }
+        }
+
+        // 3. Join the loop thread BEFORE destroying/freeing the session so no thread can UAF `session`.
         let wait_until = Instant::now() + Duration::from_secs(3);
         while !self.loop_exited.load(Ordering::SeqCst) && Instant::now() < wait_until {
             thread::sleep(Duration::from_millis(50));
@@ -672,6 +689,13 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
         if self.loop_exited.load(Ordering::SeqCst) {
             if let Some(t) = self.loop_thread.take() {
                 let _ = t.join();
+            }
+            if self.session_ptr != 0 {
+                let ptr = self.session_ptr as *mut MacFuse3Session;
+                self.session_ptr = 0;
+                unsafe {
+                    macudf_fuse3_destroy(ptr);
+                }
             }
         }
         Ok(())

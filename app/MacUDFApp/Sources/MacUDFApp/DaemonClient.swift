@@ -73,6 +73,11 @@ enum UnixSocketRPC {
             response.append(chunk, count: n)
             if chunk[0..<n].contains(0x0A) { break }
         }
+        if response.isEmpty {
+            throw NSError(domain: "MacUDF", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "后台引擎连接中断，请重试（若持续发生请查看运行日志）"
+            ])
+        }
         return response
     }
 }
@@ -100,6 +105,7 @@ final class MacUDFController: ObservableObject {
     private var daemonProcess: Process?
     private var pollTimer: Timer?
     private var lastKnownMountpoint: String?
+    private var consecutivePollFailures: Int = 0
 
     private static func defaultSocketPath() -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -185,6 +191,7 @@ final class MacUDFController: ObservableObject {
 
         switch result {
         case .success(let st):
+            consecutivePollFailures = 0
             let prevMount = lastKnownMountpoint
             status = st
             if let am = st.autoMount {
@@ -209,8 +216,12 @@ final class MacUDFController: ObservableObject {
                 errorBanner = err
             }
         case .failure:
-            // Daemon may still be starting up
-            break
+            // Auto-restart daemon if it unexpectedly exited while the menu bar app stays alive
+            consecutivePollFailures += 1
+            if consecutivePollFailures >= 4 && !isBusy {
+                consecutivePollFailures = 0
+                startDaemonIfNeeded()
+            }
         }
     }
 
