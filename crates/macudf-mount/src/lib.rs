@@ -2,10 +2,14 @@ pub mod error;
 pub mod fuse3;
 pub mod nfs3;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use macudf_mmc::OpticalDevice;
 use macudf_vfs::OverlayFs;
@@ -15,6 +19,94 @@ pub use fuse3::{
     MacFuse5State, invalidate_state_cache as invalidate_macfuse5_cache, macfuse5_state,
     register_fskit_extension,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CmdOutcome {
+    Success,
+    Failed,
+    TimedOut,
+}
+
+/// Run a short external command with a strict wall-clock timeout so a stalled `diskarbitrationd`
+/// or busy Finder vnode can NEVER hang MacUDF's unmount/eject pipeline indefinitely.
+pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
+    program: &str,
+    args: &[S],
+    timeout: Duration,
+) -> CmdOutcome {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return CmdOutcome::Failed,
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    CmdOutcome::Success
+                } else {
+                    CmdOutcome::Failed
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.try_wait();
+                    return CmdOutcome::TimedOut;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => return CmdOutcome::Failed,
+        }
+    }
+}
+
+/// Bounded-time unmount helper that NEVER touches a timed-out vnode with `stat()`/`rmdir()`,
+/// preventing daemon threads from entering uninterruptible kernel sleep (`U` state).
+/// Returns `true` when the mount detached cleanly and the empty mountpoint directory was removed.
+pub(crate) fn bounded_unmount(mountpoint: &Path) -> bool {
+    let mp = mountpoint.as_os_str();
+    match run_cmd_with_timeout("/sbin/umount", &[mp], Duration::from_secs(2)) {
+        CmdOutcome::Success => {
+            let _ = fs::remove_dir(mountpoint);
+            return true;
+        }
+        CmdOutcome::TimedOut => return false,
+        CmdOutcome::Failed => {}
+    }
+
+    match run_cmd_with_timeout(
+        "/sbin/umount",
+        &[OsStr::new("-f"), mp],
+        Duration::from_secs(3),
+    ) {
+        CmdOutcome::Success => {
+            let _ = fs::remove_dir(mountpoint);
+            return true;
+        }
+        CmdOutcome::TimedOut => return false,
+        CmdOutcome::Failed => {}
+    }
+
+    match run_cmd_with_timeout(
+        "/usr/sbin/diskutil",
+        &[OsStr::new("unmount"), OsStr::new("force"), mp],
+        Duration::from_secs(3),
+    ) {
+        CmdOutcome::Success => {
+            let _ = fs::remove_dir(mountpoint);
+            true
+        }
+        _ => false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountBackendChoice {

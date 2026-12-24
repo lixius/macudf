@@ -609,10 +609,7 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
         }
 
         if !attached {
-            let _ = Command::new("/usr/sbin/diskutil")
-                .args(["unmount", "force"])
-                .arg(mountpoint)
-                .output();
+            crate::bounded_unmount(mountpoint);
             if !loop_exited.load(Ordering::SeqCst) {
                 unsafe {
                     macudf_fuse3_stop(sess_addr as *mut MacFuse3Session);
@@ -654,24 +651,21 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
         }
         self.unmounted = true;
 
-        // 1. On macFUSE 5 (FSKit), `diskutil unmount` cleanly triggers kernel VFS detach and wakes fuse_loop.
+        // 1. Try direct kernel `/sbin/umount` first (bounded 2s; never calls stat() if it times out).
+        let mut timed_out = false;
+        let mut clean_unmount = false;
         if !self.loop_exited.load(Ordering::SeqCst) {
-            let ok = Command::new("/usr/sbin/diskutil")
-                .args(["unmount"])
-                .arg(&self.mountpoint)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !ok {
-                let _ = Command::new("/usr/sbin/diskutil")
-                    .args(["unmount", "force"])
-                    .arg(&self.mountpoint)
-                    .output();
+            let mp = self.mountpoint.as_os_str();
+            match crate::run_cmd_with_timeout("/sbin/umount", &[mp], Duration::from_secs(2)) {
+                crate::CmdOutcome::Success => clean_unmount = true,
+                crate::CmdOutcome::TimedOut => timed_out = true,
+                crate::CmdOutcome::Failed => {}
             }
         }
 
-        // 2. Give fuse_loop a moment to exit naturally from kernel unmount; only invoke fuse_exit if still running.
-        let brief_wait = Instant::now() + Duration::from_millis(500);
+        // 2. Give fuse_loop a brief moment to exit cleanly; if still running, signal fuse_exit
+        //    and escalate to force unmount (unless kernel vnode already timed out).
+        let brief_wait = Instant::now() + Duration::from_millis(400);
         while !self.loop_exited.load(Ordering::SeqCst) && Instant::now() < brief_wait {
             thread::sleep(Duration::from_millis(25));
         }
@@ -680,11 +674,36 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
                 macudf_fuse3_stop(self.session_ptr as *mut MacFuse3Session);
             }
         }
+        if !clean_unmount && !timed_out {
+            let mp = self.mountpoint.as_os_str();
+            match crate::run_cmd_with_timeout(
+                "/sbin/umount",
+                &[std::ffi::OsStr::new("-f"), mp],
+                Duration::from_secs(3),
+            ) {
+                crate::CmdOutcome::Success => clean_unmount = true,
+                crate::CmdOutcome::TimedOut => timed_out = true,
+                crate::CmdOutcome::Failed => {
+                    if crate::run_cmd_with_timeout(
+                        "/usr/sbin/diskutil",
+                        &[
+                            std::ffi::OsStr::new("unmount"),
+                            std::ffi::OsStr::new("force"),
+                            mp,
+                        ],
+                        Duration::from_secs(3),
+                    ) == crate::CmdOutcome::Success
+                    {
+                        clean_unmount = true;
+                    }
+                }
+            }
+        }
 
         // 3. Join the loop thread BEFORE destroying/freeing the session so no thread can UAF `session`.
-        let wait_until = Instant::now() + Duration::from_secs(3);
+        let wait_until = Instant::now() + Duration::from_secs(2);
         while !self.loop_exited.load(Ordering::SeqCst) && Instant::now() < wait_until {
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(40));
         }
         if self.loop_exited.load(Ordering::SeqCst) {
             if let Some(t) = self.loop_thread.take() {
@@ -697,6 +716,11 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
                     macudf_fuse3_destroy(ptr);
                 }
             }
+        }
+
+        // Only remove the empty mountpoint dir when unmount cleanly detached (never touch a timed-out vnode!)
+        if clean_unmount && !timed_out {
+            let _ = std::fs::remove_dir(&self.mountpoint);
         }
         Ok(())
     }

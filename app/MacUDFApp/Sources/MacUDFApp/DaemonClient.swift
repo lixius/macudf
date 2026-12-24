@@ -15,7 +15,7 @@ enum UnixSocketRPC {
         }
         defer { Darwin.close(fd) }
 
-        var tv = timeval(tv_sec: 120, tv_usec: 0)
+        var tv = timeval(tv_sec: 600, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -65,8 +65,10 @@ enum UnixSocketRPC {
         while true {
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n < 0 {
-                throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
-                    NSLocalizedDescriptionKey: "read() from daemon failed"
+                let err = errno
+                let desc = String(cString: strerror(err))
+                throw NSError(domain: "MacUDF", code: Int(err), userInfo: [
+                    NSLocalizedDescriptionKey: "读取后台引擎响应失败（\(desc)）"
                 ])
             }
             if n == 0 { break }

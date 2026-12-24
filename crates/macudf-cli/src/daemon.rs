@@ -281,6 +281,29 @@ fn sanitize_mount_dir_name(label: &str) -> String {
     }
 }
 
+/// Pick a fresh, non-existent mountpoint directory inside `mount_root` by inspecting only
+/// `read_dir` entry names (NEVER calling `stat()`/`mkdir()` on an existing directory that may be
+/// wedged by a stale macOS kernel/FSKit vnode lock).
+fn pick_fresh_mountpoint(mount_root: &Path, label: &str) -> PathBuf {
+    let base = sanitize_mount_dir_name(label);
+    let mut existing = std::collections::HashSet::new();
+    if let Ok(rd) = fs::read_dir(mount_root) {
+        for entry in rd.flatten() {
+            existing.insert(entry.file_name());
+        }
+    }
+    if !existing.contains(std::ffi::OsStr::new(&base)) {
+        return mount_root.join(base);
+    }
+    for n in 2..=999 {
+        let cand = format!("{base}_{n}");
+        if !existing.contains(std::ffi::OsStr::new(&cand)) {
+            return mount_root.join(cand);
+        }
+    }
+    mount_root.join(format!("{base}_{}", std::process::id()))
+}
+
 fn build_status_json(state: &DaemonState) -> String {
     let mf_state = macfuse5_state();
     let macfuse_available = mf_state == macudf_mount::MacFuse5State::Ready;
@@ -652,7 +675,7 @@ fn handle_command(
                 }
             };
             let label = overlay.volume_info().label.clone();
-            let mp = mount_root.join(sanitize_mount_dir_name(&label));
+            let mp = pick_fresh_mountpoint(&mount_root, &label);
             let fs_arc = Arc::new(Mutex::new(overlay));
 
             match MountedVolume::mount(fs_arc, &mp, &label, choice) {
@@ -741,29 +764,42 @@ fn handle_command(
             let finalize = json_get_bool(line, "finalize").unwrap_or(false);
             let eject = json_get_bool(line, "eject").unwrap_or(false);
 
-            let active = {
+            let (active, progress) = {
                 let mut guard = state_arc.lock().unwrap();
-                guard.active.take()
+                (guard.active.take(), Arc::clone(&guard.progress))
             };
             let Some(mut act) = active else {
                 return "{\"ok\":true}".into();
             };
 
-            // First unmount VFS so Finder stops sending writes
+            // First unmount VFS (bounded time) so Finder stops sending writes
+            progress.set_phase("正在卸载挂载点...");
             let _ = act.mounted.unmount();
 
             // Flush staged changes, optionally close session, optionally eject tray
             let fs_arc = Arc::clone(act.mounted.fs());
             let mut err_out = None;
             if sync_first || close_session || finalize || eject {
+                progress.set_phase(if close_session {
+                    "正在同步并关闭会话弹出..."
+                } else if eject {
+                    "正在同步缓存并弹出光盘..."
+                } else {
+                    "正在同步缓存到光盘..."
+                });
                 let mut fsg = fs_arc.lock().unwrap();
                 if let Err(e) = fsg.safe_eject(close_session, finalize, eject) {
                     err_out = Some(e.to_string());
                 }
             }
             drop(act);
+            progress.clear();
 
             let mut guard = state_arc.lock().unwrap();
+            if eject {
+                guard.last_media_sig = None;
+                guard.detected_blank = None;
+            }
             if let Some(e) = err_out {
                 guard.last_error = Some(e.clone());
                 guard.log(format!("Unmount completed with warning: {e}"));
@@ -971,8 +1007,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                                 if let Ok(vol) = UdfVolume::open(AnyDevice::Physical(drv)) {
                                                     if let Ok(overlay) = OverlayFs::open(vol) {
                                                         let label = overlay.volume_info().label.clone();
-                                                        let mp = mount_root
-                                                            .join(sanitize_mount_dir_name(&label));
+                                                        let mp = pick_fresh_mountpoint(&mount_root, &label);
                                                         let fs_arc = Arc::new(Mutex::new(overlay));
                                                         match MountedVolume::mount(
                                                             fs_arc,

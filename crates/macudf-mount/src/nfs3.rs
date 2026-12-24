@@ -1009,18 +1009,7 @@ impl Nfs3MountHandle {
             return Ok(());
         }
         self.unmounted = true;
-        let ok = Command::new("/usr/sbin/diskutil")
-            .args(["unmount"])
-            .arg(&self.mountpoint)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !ok {
-            let _ = Command::new("/usr/sbin/diskutil")
-                .args(["unmount", "force"])
-                .arg(&self.mountpoint)
-                .output();
-        }
+        let _ = crate::bounded_unmount(&self.mountpoint);
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
