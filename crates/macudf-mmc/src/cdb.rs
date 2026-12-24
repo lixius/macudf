@@ -24,7 +24,9 @@ pub fn parse_inquiry(buf: &[u8]) -> Result<InquiryData> {
         return Err(MmcError::InvalidResponse("INQUIRY response shorter than 36 bytes"));
     }
     let trim = |slice: &[u8]| -> String {
-        String::from_utf8_lossy(slice).trim().to_string()
+        String::from_utf8_lossy(slice)
+            .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+            .to_string()
     };
     Ok(InquiryData {
         peripheral_device_type: buf[0] & 0x1F,

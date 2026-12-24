@@ -95,7 +95,7 @@ private final class DownloadBridge: NSObject, URLSessionDownloadDelegate, @unche
             cfg.timeoutIntervalForResource = 600
             let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
             var req = URLRequest(url: url)
-            req.setValue("MacUDF/0.2.2", forHTTPHeaderField: "User-Agent")
+            req.setValue("MacUDF/0.2.3", forHTTPHeaderField: "User-Agent")
             let task = session.downloadTask(with: req)
             task.resume()
         }
@@ -239,7 +239,7 @@ enum MacFuseInstaller {
         var req = URLRequest(url: macFuseLatestReleaseAPI)
         req.timeoutInterval = 15
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("MacUDF/0.2.2", forHTTPHeaderField: "User-Agent")
+        req.setValue("MacUDF/0.2.3", forHTTPHeaderField: "User-Agent")
 
         let (data, resp): (Data, URLResponse)
         do {
@@ -283,7 +283,7 @@ enum MacFuseInstaller {
     private static func fetchExpectedSha256(url: URL, fileName: String) async throws -> String? {
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
-        req.setValue("MacUDF/0.2.2", forHTTPHeaderField: "User-Agent")
+        req.setValue("MacUDF/0.2.3", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             return nil

@@ -1288,6 +1288,13 @@ impl<D: OpticalDevice> UdfVolume<D> {
             }
         }
 
+        // Always configure Write Parameters Mode Page 0x05 to Incremental Data Mode 1 before
+        // CLOSE TRACK/SESSION. Drives such as TSSTcorp power on with Page 0x05 defaulted to
+        // Audio/TAO (write_type=0x01, track_mode=0x00, data_blk_type=0x00) and reject
+        // CLOSE TRACK/SESSION with SK=0x05 ASC=0x64 ASCQ=0x00 ("Illegal mode for this track")
+        // unless Page 0x05 matches the open data packet track.
+        self.device.set_write_params_incremental(cfg.current_profile)?;
+
         if let Some(p) = self.device.progress() {
             p.set_phase("正在关闭轨道与会话（约需 15–30 秒）...");
         }
