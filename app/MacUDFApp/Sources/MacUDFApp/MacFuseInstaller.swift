@@ -5,6 +5,10 @@ import Foundation
 private let officialMacFuseTeamID = "3T5GSNBU6W"
 private let macFuseLatestReleaseAPI = URL(string: "https://api.github.com/repos/macfuse/macfuse/releases/latest")!
 let macFuseOfficialWebsiteURL = URL(string: "https://macfuse.github.io/")!
+private var macUDFUserAgent: String {
+    let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.4.0"
+    return "MacUDF/\(ver)"
+}
 
 enum MacFuseInstallerError: LocalizedError {
     case apiFailed(String)
@@ -95,7 +99,7 @@ private final class DownloadBridge: NSObject, URLSessionDownloadDelegate, @unche
             cfg.timeoutIntervalForResource = 600
             let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
             var req = URLRequest(url: url)
-            req.setValue("MacUDF/0.3.1", forHTTPHeaderField: "User-Agent")
+            req.setValue(macUDFUserAgent, forHTTPHeaderField: "User-Agent")
             let task = session.downloadTask(with: req)
             task.resume()
         }
@@ -242,7 +246,7 @@ enum MacFuseInstaller {
         var req = URLRequest(url: macFuseLatestReleaseAPI)
         req.timeoutInterval = 15
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("MacUDF/0.3.1", forHTTPHeaderField: "User-Agent")
+        req.setValue(macUDFUserAgent, forHTTPHeaderField: "User-Agent")
 
         let (data, resp): (Data, URLResponse)
         do {
@@ -286,7 +290,7 @@ enum MacFuseInstaller {
     private static func fetchExpectedSha256(url: URL, fileName: String) async throws -> String {
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
-        req.setValue("MacUDF/0.3.1", forHTTPHeaderField: "User-Agent")
+        req.setValue(macUDFUserAgent, forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw MacFuseInstallerError.downloadFailed("下载 SHA-256 校验文件失败: HTTP \(http.statusCode)")

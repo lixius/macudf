@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 
-VERSION="${MACUDF_VERSION:-0.3.1}"
-BUILD_NUMBER="${MACUDF_BUILD_NUMBER:-7}"
+VERSION="${MACUDF_VERSION:-0.4.0}"
+BUILD_NUMBER="${MACUDF_BUILD_NUMBER:-8}"
 BUNDLE_ID="${MACUDF_BUNDLE_ID:-io.github.lixius.MacUDF}"
 
 echo "==> [1/4] Building Rust engine (macudf release, deployment target ${MACOSX_DEPLOYMENT_TARGET})..."
