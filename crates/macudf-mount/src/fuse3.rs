@@ -513,7 +513,7 @@ pub struct Fuse3MountHandle<D: OpticalDevice + Send + 'static> {
     session_ptr: usize,
     loop_exited: Arc<AtomicBool>,
     loop_thread: Option<JoinHandle<()>>,
-    _ctx_box: Box<FuseContext<D>>,
+    _ctx_box: Option<Box<FuseContext<D>>>,
     unmounted: bool,
 }
 
@@ -640,7 +640,7 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
             session_ptr: sess_addr,
             loop_exited,
             loop_thread: Some(loop_thread),
-            _ctx_box: ctx_box,
+            _ctx_box: Some(ctx_box),
             unmounted: false,
         })
     }
@@ -716,6 +716,10 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
                     macudf_fuse3_destroy(ptr);
                 }
             }
+        } else if let Some(ctx) = self._ctx_box.take() {
+            // Keep FuseContext alive if the FUSE loop thread did not exit in time so
+            // subsequent callbacks on a wedged mount can never UAF `cb.ctx`!
+            std::mem::forget(ctx);
         }
 
         // Only remove the empty mountpoint dir when unmount cleanly detached (never touch a timed-out vnode!)

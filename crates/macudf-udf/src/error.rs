@@ -14,6 +14,11 @@ pub enum UdfError {
     IsADirectory(String),
     DirectoryNotEmpty(String),
     InvalidPath(String),
+    NameTooLong(String),
+    NoSpace {
+        needed_sectors: u32,
+        free_sectors: u32,
+    },
     ReadOnly(String),
     Unsupported(String),
 }
@@ -29,6 +34,17 @@ impl fmt::Display for UdfError {
             Self::IsADirectory(p) => write!(f, "Is a directory: {p}"),
             Self::DirectoryNotEmpty(p) => write!(f, "Directory not empty: {p}"),
             Self::InvalidPath(p) => write!(f, "Invalid path: {p}"),
+            Self::NameTooLong(name) => write!(
+                f,
+                "File name exceeds UDF 255-byte CS0 limit: {name}"
+            ),
+            Self::NoSpace {
+                needed_sectors,
+                free_sectors,
+            } => write!(
+                f,
+                "Insufficient optical disc space: commit requires {needed_sectors} sectors, only {free_sectors} free"
+            ),
             Self::ReadOnly(msg) => write!(f, "Read-only volume: {msg}"),
             Self::Unsupported(msg) => write!(f, "Unsupported UDF feature: {msg}"),
         }

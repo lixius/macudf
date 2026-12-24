@@ -190,11 +190,10 @@ enum MacFuseInstaller {
 
         if let shaURL = release.sha256URL {
             onProgress("正在校验 SHA-256 完整性...", 0, 0)
-            if let expectedHex = try? await fetchExpectedSha256(url: shaURL, fileName: release.dmgName) {
-                let actualHex = try computeFileSha256(url: dmgPath)
-                guard actualHex.lowercased() == expectedHex.lowercased() else {
-                    throw MacFuseInstallerError.sha256Mismatch(expected: expectedHex, actual: actualHex)
-                }
+            let expectedHex = try await fetchExpectedSha256(url: shaURL, fileName: release.dmgName)
+            let actualHex = try computeFileSha256(url: dmgPath)
+            guard actualHex.lowercased() == expectedHex.lowercased() else {
+                throw MacFuseInstallerError.sha256Mismatch(expected: expectedHex, actual: actualHex)
             }
         }
 
@@ -229,10 +228,14 @@ enum MacFuseInstaller {
         onProgress: @escaping ProgressCallback
     ) throws {
         onProgress("正在校验官方 Apple 开发者签名...", 0, 0)
+        // Pre-verify signature and capture SHA-256 BEFORE prompting for admin privileges.
+        // The privileged step copies the pkg into a root-owned 0700 directory and re-verifies
+        // both the exact SHA-256 and exact pkgutil certificate chain to eliminate TOCTOU races.
+        let expectedPkgSha256 = try computeFileSha256(url: pkgURL)
         try verifyOfficialPkgSignature(pkgURL: pkgURL)
 
         onProgress("等待输入管理员密码并安装 \(displayLabel)...", 0, 0)
-        try runPrivilegedPkgInstall(pkgURL: pkgURL)
+        try runPrivilegedPkgInstall(pkgURL: pkgURL, expectedSha256: expectedPkgSha256)
     }
 
     private static func fetchLatestRelease() async throws -> MacFuseReleaseInfo {
@@ -280,22 +283,38 @@ enum MacFuseInstaller {
         )
     }
 
-    private static func fetchExpectedSha256(url: URL, fileName: String) async throws -> String? {
+    private static func fetchExpectedSha256(url: URL, fileName: String) async throws -> String {
         var req = URLRequest(url: url)
         req.timeoutInterval = 15
         req.setValue("MacUDF/0.3.1", forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            return nil
+            throw MacFuseInstallerError.downloadFailed("下载 SHA-256 校验文件失败: HTTP \(http.statusCode)")
         }
-        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw MacFuseInstallerError.downloadFailed("SHA-256 校验文件编码无效")
+        }
+        let isHex64: (Substring) -> Bool = { s in
+            s.count == 64 && s.allSatisfy { $0.isHexDigit }
+        }
+        var singleHashCandidate: String?
         for line in text.split(whereSeparator: \.isNewline) {
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            if parts.count >= 2 && parts[1] == fileName && parts[0].count == 64 {
-                return String(parts[0])
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            let parts = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            if parts.count >= 2 && isHex64(parts[0]) {
+                let candidateName = parts[1].hasPrefix("*") ? String(parts[1].dropFirst()) : String(parts[1])
+                if candidateName == fileName {
+                    return String(parts[0])
+                }
+            } else if parts.count == 1 && isHex64(parts[0]) {
+                singleHashCandidate = String(parts[0])
             }
         }
-        return nil
+        if let hash = singleHashCandidate {
+            return hash
+        }
+        throw MacFuseInstallerError.downloadFailed("未在 SHA-256 文件中找到 \(fileName) 对应的有效摘要")
     }
 
     private static func computeFileSha256(url: URL) throws -> String {
@@ -380,16 +399,32 @@ enum MacFuseInstaller {
         throw MacFuseInstallerError.pkgNotFoundInDmg
     }
 
+    /// Strictly parse `pkgutil --check-signature` output line-by-line so an attacker-controlled
+    /// filename (e.g. `evil_3T5GSNBU6W.pkg`) can NEVER spoof the leaf certificate Team ID check.
     private static func verifyOfficialPkgSignature(pkgURL: URL) throws {
         let out = try runSubprocess("/usr/sbin/pkgutil", args: ["--check-signature", pkgURL.path])
         let text = out.combinedOutput
         guard out.status == 0 else {
             throw MacFuseInstallerError.signatureInvalid(text)
         }
-        let hasAppleDevCert = text.contains("signed by a developer certificate issued by Apple")
-        let hasOfficialTeam = text.contains(officialMacFuseTeamID)
-        guard hasAppleDevCert && hasOfficialTeam else {
-            throw MacFuseInstallerError.signatureInvalid("证书 Team ID 与官方 macFUSE (\(officialMacFuseTeamID)) 不一致")
+        var hasValidStatus = false
+        var inCertChain = false
+        var hasValidLeafTeam = false
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Status:") && line.contains("signed by a developer certificate issued by Apple") {
+                hasValidStatus = true
+            } else if line == "Certificate Chain:" {
+                inCertChain = true
+            } else if inCertChain && line.hasPrefix("1. Developer ID Installer:") {
+                if line.hasSuffix("(\(officialMacFuseTeamID))") {
+                    hasValidLeafTeam = true
+                }
+                break
+            }
+        }
+        guard hasValidStatus && hasValidLeafTeam else {
+            throw MacFuseInstallerError.signatureInvalid("叶证书签发状态或 Team ID 与官方 macFUSE (\(officialMacFuseTeamID)) 不一致")
         }
     }
 
@@ -402,8 +437,26 @@ enum MacFuseInstaller {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
-    private static func runPrivilegedPkgInstall(pkgURL: URL) throws {
-        let shellCmd = "/usr/sbin/installer -pkg \(shellSingleQuote(pkgURL.path)) -target /"
+    private static func runPrivilegedPkgInstall(pkgURL: URL, expectedSha256: String) throws {
+        let srcQuoted = shellSingleQuote(pkgURL.path)
+        let shaQuoted = shellSingleQuote(expectedSha256.lowercased())
+        let shellCmd = """
+        set -eu; \
+        SAFE_DIR="$(/usr/bin/mktemp -d /private/tmp/macudf-install.XXXXXX)"; \
+        trap '/bin/rm -rf "$SAFE_DIR"' EXIT; \
+        /bin/chmod 700 "$SAFE_DIR"; \
+        /usr/sbin/chown root:wheel "$SAFE_DIR"; \
+        SAFE_PKG="$SAFE_DIR/macfuse.pkg"; \
+        test -f \(srcQuoted); \
+        /bin/cp -f \(srcQuoted) "$SAFE_PKG"; \
+        /bin/chmod 600 "$SAFE_PKG"; \
+        ACTUAL_SHA="$(/usr/bin/shasum -a 256 "$SAFE_PKG" | /usr/bin/awk '{print $1}')"; \
+        if [ "$ACTUAL_SHA" != \(shaQuoted) ]; then echo "安装包在提权前发生变化，已中止安装" >&2; exit 77; fi; \
+        SIG_OUT="$(/usr/sbin/pkgutil --check-signature "$SAFE_PKG")"; \
+        printf '%s\\n' "$SIG_OUT" | /usr/bin/grep -Eq '^[[:space:]]*Status:.*signed by a developer certificate issued by Apple'; \
+        printf '%s\\n' "$SIG_OUT" | /usr/bin/grep -Eq '^[[:space:]]*1\\. Developer ID Installer:.*\\(\(officialMacFuseTeamID)\\)[[:space:]]*$'; \
+        /usr/sbin/installer -pkg "$SAFE_PKG" -target /
+        """
         let prompt = "MacUDF 需要管理员权限以安装官方 macFUSE 5 文件系统组件。"
         let script = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges with prompt \"\(appleScriptEscape(prompt))\""
 

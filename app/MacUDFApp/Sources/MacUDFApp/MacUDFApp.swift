@@ -47,8 +47,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        let sock = controller.socketPath
-        _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"shutdown"}"#)
+        controller.sendShutdownIfNeeded()
     }
 
     private func updateStatusButton(active: ActiveMountInfo?) {

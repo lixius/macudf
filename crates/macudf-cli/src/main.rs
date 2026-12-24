@@ -449,9 +449,21 @@ fn dispatch_with_device<D: OpticalDevice + Send + 'static>(
                 }
             }
 
-            println!("\nUnmounting {} and flushing pending changes...", mp.display());
+            println!("\nFlushing pending changes before unmounting {}...", mp.display());
+            fs_arc.lock().unwrap().set_draining(true);
+            let rep = match fs_arc.lock().unwrap().sync_to_disc() {
+                Ok(r) => r,
+                Err(e) => {
+                    let staging = fs_arc.lock().unwrap().staging_dir().display().to_string();
+                    let _ = mounted.unmount();
+                    return Err(format!(
+                        "Final sync failed ({e}); uncommitted staged files preserved at {staging}"
+                    )
+                    .into());
+                }
+            };
             let _ = mounted.unmount();
-            let rep = fs_arc.lock().unwrap().safe_eject(close_on_exit, false, false)?;
+            fs_arc.lock().unwrap().finish_eject(close_on_exit, false, false)?;
             println!(
                 "Done. Final sync: {} op(s), {}, VAT LBA {:?}, free {}",
                 rep.ops_committed,

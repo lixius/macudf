@@ -130,3 +130,48 @@ fn dvdr_ecc_padded_many_files_multi_sector_dir_and_vat() {
         Err(UdfError::NotFound(_))
     ));
 }
+
+#[test]
+fn long_utf16_filename_rejected_without_corrupting_directory() {
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 16_384);
+    let mut vol = UdfVolume::format_blank(dev, "NAME_LIMIT").unwrap();
+    let nwa_before = vol.info().unwrap().next_writable_address;
+
+    // 140 ASCII + curly apostrophe -> CS0 UTF-16 = 1 + 2*150 = 301 bytes (> 255 L_FI max)
+    let too_long = format!("/{}\u{2019}s notes.pdf", "a".repeat(140));
+    let err = vol.write_file(&too_long, b"x".to_vec()).unwrap_err();
+    assert!(matches!(err, UdfError::NameTooLong(_)));
+
+    // Disc must NOT have been written at all and root directory stays healthy!
+    assert_eq!(vol.info().unwrap().next_writable_address, nwa_before);
+    assert!(vol.list_dir("/", false).unwrap().is_empty());
+
+    // Exact boundary: 127 CJK chars -> CS0 UTF-16 = 1 + 2*127 = 255 bytes -> allowed!
+    let exact_max = format!("/{}", "测".repeat(127));
+    vol.write_file(&exact_max, b"ok".to_vec()).unwrap();
+    let dev = vol.into_device();
+    let mut cold = UdfVolume::open(dev).unwrap();
+    assert_eq!(cold.read_file(&exact_max).unwrap(), b"ok");
+}
+
+#[test]
+fn commit_preflight_rejects_out_of_space_before_burning_any_sector() {
+    // Tiny disc: 320 sectors total (~272 header + ~48 free sectors)
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 320);
+    let mut vol = UdfVolume::format_blank(dev, "TINY_DISC").unwrap();
+    let nwa_before = vol.info().unwrap().next_writable_address;
+
+    // Try writing 200 KiB (~100 sectors) — far larger than remaining free sectors
+    let err = vol
+        .write_file("/too_big.bin", vec![0xAB; 200 * 1024])
+        .unwrap_err();
+    assert!(matches!(err, UdfError::NoSpace { .. }));
+
+    // NWA must NOT have moved — zero wasted WORM sectors!
+    assert_eq!(vol.info().unwrap().next_writable_address, nwa_before);
+
+    // Disc remains completely readable and still accepts small files
+    vol.write_file("/small.txt", b"fits".to_vec()).unwrap();
+    let mut cold = UdfVolume::open(vol.into_device()).unwrap();
+    assert_eq!(cold.read_file("/small.txt").unwrap(), b"fits");
+}

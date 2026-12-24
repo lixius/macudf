@@ -14,6 +14,20 @@ pub const UDF_LV_INFO_IDENT: &[u8] = b"*UDF LV Info";
 pub const UDF_VIRTUAL_PART_IDENT: &[u8] = b"*UDF Virtual Partition";
 pub const VAT_HEADER_LEN_201: u16 = 152;
 pub const NO_PREV_VAT: u32 = 0xFFFF_FFFF;
+/// ECMA-167 / OSTA UDF 2.01 File Identifier length field (`L_FI`) is a `u8` (max 255 bytes CS0).
+pub const MAX_FID_NAME_CS0_BYTES: usize = 255;
+
+/// Validate a filename against UDF CS0 `L_FI` length bounds (<= 255 encoded bytes) and return its CS0 bytes.
+pub fn validate_udf_filename(name: &str) -> Result<Vec<u8>> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(UdfError::InvalidPath(name.to_string()));
+    }
+    let encoded = encode_cs0(name);
+    if encoded.len() > MAX_FID_NAME_CS0_BYTES {
+        return Err(UdfError::NameTooLong(name.to_string()));
+    }
+    Ok(encoded)
+}
 
 /// Parsed File Entry (Tag 261) or Extended File Entry (Tag 266).
 #[derive(Debug, Clone)]
@@ -217,8 +231,11 @@ impl ParsedFid {
     }
 
     /// Encode this FID at `tag_location` (block containing start of this FID).
-    pub fn encode(&self, tag_serial: u16, tag_location: u32) -> Vec<u8> {
+    pub fn encode(&self, tag_serial: u16, tag_location: u32) -> Result<Vec<u8>> {
         let l_fi = self.raw_name_cs0.len();
+        if l_fi > MAX_FID_NAME_CS0_BYTES {
+            return Err(UdfError::NameTooLong(self.name.clone()));
+        }
         let total = pad4(38 + l_fi);
         let mut buf = vec![0u8; total];
         buf[16..18].copy_from_slice(&self.file_version_number.to_le_bytes());
@@ -235,7 +252,7 @@ impl ParsedFid {
             (total - 16) as u16,
             tag_location,
         );
-        buf
+        Ok(buf)
     }
 
     pub fn new_parent(parent_icb: LongAd) -> Self {
@@ -249,8 +266,9 @@ impl ParsedFid {
         }
     }
 
-    pub fn new_entry(name: &str, is_dir: bool, icb: LongAd) -> Self {
-        Self {
+    pub fn try_new_entry(name: &str, is_dir: bool, icb: LongAd) -> Result<Self> {
+        let raw_name_cs0 = validate_udf_filename(name)?;
+        Ok(Self {
             file_version_number: 1,
             file_characteristics: if is_dir {
                 crate::ecma167::fid_char::DIRECTORY
@@ -259,8 +277,8 @@ impl ParsedFid {
             },
             icb,
             name: name.to_string(),
-            raw_name_cs0: encode_cs0(name),
-        }
+            raw_name_cs0,
+        })
     }
 }
 
@@ -274,16 +292,16 @@ pub fn encode_fid_stream(
     tag_serial: u16,
     base_block_inline: Option<u32>,
     ext_start_lbn: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for fid in fids {
         let loc = match base_block_inline {
             Some(v) => v,
             None => ext_start_lbn + (out.len() / SECTOR_SIZE) as u32,
         };
-        out.extend_from_slice(&fid.encode(tag_serial, loc));
+        out.extend_from_slice(&fid.encode(tag_serial, loc)?);
     }
-    out
+    Ok(out)
 }
 
 /// Parsed UDF 2.01 VAT payload (header + mapping entries).
@@ -468,6 +486,17 @@ pub fn build_efe_sector(
     sec
 }
 
+/// Compute the exact number of sectors `build_vat_sectors` will emit for `vat`.
+pub fn vat_sector_count(vat: &ParsedVat) -> usize {
+    let payload_len = VAT_HEADER_LEN_201 as usize + vat.entries.len() * 4;
+    let max_inline = SECTOR_SIZE - 176;
+    if payload_len <= max_inline {
+        1
+    } else {
+        payload_len.div_ceil(SECTOR_SIZE) + 1
+    }
+}
+
 /// Build the VAT ICB File Entry (Tag 261, file_type = 248) plus any preceding data sectors
 /// if the VAT exceeds inline capacity (`1872` bytes = 430 virtual entries).
 ///
@@ -481,6 +510,7 @@ pub fn build_vat_sectors(
 ) -> (Vec<[u8; SECTOR_SIZE]>, u32) {
     let payload = vat.encode_udf201();
     let max_inline = SECTOR_SIZE - 176;
+    let expected_sectors = vat_sector_count(vat);
 
     if payload.len() <= max_inline {
         let mut fe = [0u8; SECTOR_SIZE];
@@ -513,6 +543,7 @@ pub fn build_vat_sectors(
             crc_len,
             start_phys_lbn,
         );
+        debug_assert_eq!(1, expected_sectors);
         (vec![fe], start_phys_lbn)
     } else {
         // Store VAT data in contiguous physical sectors starting at `start_phys_lbn`,
@@ -563,6 +594,7 @@ pub fn build_vat_sectors(
             vat_icb_lbn,
         );
         out.push(fe);
+        debug_assert_eq!(out.len(), expected_sectors);
         (out, vat_icb_lbn)
     }
 }

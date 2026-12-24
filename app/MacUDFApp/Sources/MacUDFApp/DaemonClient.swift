@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 
 /// Low-level POSIX Unix Domain Socket request/response transport to `macudf daemon`.
 enum UnixSocketRPC {
-    static func send(socketPath: String, jsonLine: String) throws -> Data {
+    static func send(socketPath: String, jsonLine: String, timeoutSecs: Int = 600) throws -> Data {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
@@ -15,7 +15,7 @@ enum UnixSocketRPC {
         }
         defer { Darwin.close(fd) }
 
-        var tv = timeval(tv_sec: 600, tv_usec: 0)
+        var tv = timeval(tv_sec: timeoutSecs, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -108,6 +108,9 @@ final class MacUDFController: ObservableObject {
     private var pollTimer: Timer?
     private var lastKnownMountpoint: String?
     private var consecutivePollFailures: Int = 0
+    private var isRefreshingStatus: Bool = false
+    private var isStartingDaemon: Bool = false
+    private var didSendShutdown: Bool = false
 
     private static func defaultSocketPath() -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -120,8 +123,17 @@ final class MacUDFController: ObservableObject {
 
     init() {
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
-        startDaemonIfNeeded()
-        startPolling()
+        Task { [weak self] in
+            await self?.startDaemonIfNeededAsync()
+            self?.startPolling()
+        }
+    }
+
+    /// Safely reveal a mounted disc directory in Finder without letting LaunchServices
+    /// interpret a crafted directory name as an executable bundle.
+    private func revealMountInFinder(path: String) {
+        let url = URL(fileURLWithPath: path)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     private func locateDaemonBinary() -> URL? {
@@ -149,9 +161,16 @@ final class MacUDFController: ObservableObject {
         return nil
     }
 
-    func startDaemonIfNeeded() {
-        // Check if an existing daemon is already reachable
-        if (try? UnixSocketRPC.send(socketPath: socketPath, jsonLine: #"{"cmd":"status"}"#)) != nil {
+    func startDaemonIfNeededAsync() async {
+        guard !isStartingDaemon else { return }
+        isStartingDaemon = true
+        defer { isStartingDaemon = false }
+
+        let sock = socketPath
+        let reachable = await Task.detached { () -> Bool in
+            (try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"status"}"#, timeoutSecs: 2)) != nil
+        }.value
+        if reachable {
             return
         }
         guard let bin = locateDaemonBinary() else {
@@ -180,10 +199,19 @@ final class MacUDFController: ObservableObject {
     }
 
     func refreshStatus() async {
+        // Single-flight guard: never pile up overlapping blocking socket reads in the cooperative pool!
+        guard !isRefreshingStatus else { return }
+        isRefreshingStatus = true
+        defer { isRefreshingStatus = false }
+
         let sock = socketPath
         let result = await Task.detached { () -> Result<DaemonStatus, Error> in
             do {
-                let data = try UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"status"}"#)
+                let data = try UnixSocketRPC.send(
+                    socketPath: sock,
+                    jsonLine: #"{"cmd":"status"}"#,
+                    timeoutSecs: 5
+                )
                 let decoded = try JSONDecoder().decode(DaemonStatus.self, from: data)
                 return .success(decoded)
             } catch {
@@ -207,9 +235,9 @@ final class MacUDFController: ObservableObject {
                 } else {
                     autoSyncSecs = s < 10 ? 5 : 15
                 }
-                // Automatically open Finder when a disc gets auto-mounted on insert
+                // Automatically reveal in Finder when a disc gets auto-mounted on insert
                 if prevMount == nil && !isBusy {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: act.mountpoint))
+                    revealMountInFinder(path: act.mountpoint)
                 }
             } else {
                 lastKnownMountpoint = nil
@@ -222,7 +250,7 @@ final class MacUDFController: ObservableObject {
             consecutivePollFailures += 1
             if consecutivePollFailures >= 4 && !isBusy {
                 consecutivePollFailures = 0
-                startDaemonIfNeeded()
+                await startDaemonIfNeededAsync()
             }
         }
     }
@@ -280,7 +308,7 @@ final class MacUDFController: ObservableObject {
                     self.status = resp
                     self.errorBanner = nil
                     if let mp = resp.active?.mountpoint {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: mp))
+                        self.revealMountInFinder(path: mp)
                     }
                 } else {
                     self.errorBanner = resp.error ?? "挂载失败"
@@ -357,7 +385,7 @@ final class MacUDFController: ObservableObject {
 
     func openInFinder() {
         if let mp = status?.active?.mountpoint {
-            NSWorkspace.shared.open(URL(fileURLWithPath: mp))
+            revealMountInFinder(path: mp)
         }
     }
 
@@ -512,11 +540,31 @@ final class MacUDFController: ObservableObject {
         }
     }
 
-    func shutdownAndQuit() {
+    func sendShutdownIfNeeded() {
+        guard !didSendShutdown else { return }
+        didSendShutdown = true
+        pollTimer?.invalidate()
+        pollTimer = nil
         let sock = socketPath
-        _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"shutdown"}"#)
-        daemonProcess?.terminate()
-        NSApplication.shared.terminate(nil)
+        _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"shutdown"}"#, timeoutSecs: 10)
+    }
+
+    func shutdownAndQuit() {
+        guard !isBusy else { return }
+        isBusy = true
+        busyLabel = "正在同步并安全退出..."
+        didSendShutdown = true
+        pollTimer?.invalidate()
+        pollTimer = nil
+        let sock = socketPath
+        let proc = daemonProcess
+        Task {
+            await Task.detached {
+                _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"shutdown"}"#, timeoutSecs: 30)
+            }.value
+            proc?.terminate()
+            NSApplication.shared.terminate(nil)
+        }
     }
 
     private func runAction(_ label: String, work: @escaping @Sendable (String) async throws -> Void) {

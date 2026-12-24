@@ -260,7 +260,9 @@ static int op_rmdir(const char *path) {
 }
 
 static int op_rename(const char *from, const char *to, unsigned int flags) {
-    (void)flags;
+    if (flags != 0) {
+        return -EINVAL;
+    }
     MacUdfFuseCallbacks *cb = get_cb();
     if (!cb || !cb->rename) return -EIO;
     return cb->rename(cb->ctx, from, to);
@@ -277,7 +279,16 @@ static int op_utimens(const char *path, const struct timespec tv[2], struct fuse
     (void)fi;
     MacUdfFuseCallbacks *cb = get_cb();
     if (!cb || !cb->utimens) return 0;
-    int64_t mtime = (int64_t)tv[1].tv_sec;
+    int64_t mtime;
+    if (tv == NULL) {
+        mtime = (int64_t)time(NULL);
+    } else if (tv[1].tv_nsec == UTIME_OMIT) {
+        return 0;
+    } else if (tv[1].tv_nsec == UTIME_NOW) {
+        mtime = (int64_t)time(NULL);
+    } else {
+        mtime = (int64_t)tv[1].tv_sec;
+    }
     return cb->utimens(cb->ctx, path, mtime);
 }
 

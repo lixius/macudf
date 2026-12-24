@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use macudf_mmc::{CloseFunction, DiscStatus, OpticalDevice, SECTOR_SIZE};
 
@@ -7,7 +7,7 @@ use crate::descriptors::{
     build_efe_sector, build_fsd_sector, build_iuvd_sector, build_lvd_sector, build_lvid_sector,
     build_pd_sector, build_pvd_sector, build_td_sector, build_usd_sector, build_vat_sectors,
     build_vrs_sector, encode_fid_stream, make_virtual_icb_ad, parse_fsd_root_icb,
-    parse_vds_sectors,
+    parse_vds_sectors, vat_sector_count,
 };
 use crate::ecma167::{
     DescriptorTag, ExtentAd, LbAddr, LongAd, ShortAd, UDF_REV_201, UdfTimestamp, alloc_type,
@@ -35,12 +35,16 @@ const MAX_SINGLE_EXTENT_BYTES: usize = 0x3FFF_F800;
 const DIR_PERMISSIONS: u32 = 0x0000_7FFF;
 const FILE_PERMISSIONS: u32 = 0x0000_7BDE;
 
+/// Maximum number of Allocation Extent Descriptor (Tag 258) continuation hops per file.
+const MAX_AED_DEPTH: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct DirEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
     pub virtual_lbn: u32,
+    pub unique_id: u64,
     pub modify_time: UdfTimestamp,
     pub deleted: bool,
 }
@@ -73,6 +77,55 @@ pub enum StagedOp {
     Rename { from: String, to: String },
 }
 
+/// Declarative file write inside a `TreeCommitPlan`.
+#[derive(Debug, Clone)]
+pub struct TreeFileWrite {
+    pub node_id: u64,
+    pub v_lbn: Option<u32>,
+    pub unique_id: Option<u64>,
+    pub mtime_sec: i64,
+    pub data: Vec<u8>,
+}
+
+/// Declarative child entry inside a `TreeDirWrite`.
+#[derive(Debug, Clone)]
+pub struct TreeDirChild {
+    pub name: String,
+    pub is_dir: bool,
+    pub node_id: u64,
+}
+
+/// Declarative dirty-directory rebuild inside a `TreeCommitPlan`.
+#[derive(Debug, Clone)]
+pub struct TreeDirWrite {
+    pub node_id: u64,
+    pub v_lbn: Option<u32>,
+    pub unique_id: Option<u64>,
+    pub parent_node_id: u64,
+    pub mtime_sec: i64,
+    pub children: Vec<TreeDirChild>,
+}
+
+/// Full declarative snapshot delta committed as ONE sequential burn + ONE VAT update.
+#[derive(Debug, Clone)]
+pub struct TreeCommitPlan {
+    pub root_node_id: u64,
+    /// Existing `(v_lbn, unique_id)` for all surviving committed nodes referenced by dirty dirs (including root).
+    pub existing_identities: HashMap<u64, (u32, u64)>,
+    pub file_writes: Vec<TreeFileWrite>,
+    pub dir_writes: Vec<TreeDirWrite>,
+    pub freed_v_lbns: Vec<u32>,
+    pub total_live_files: u32,
+    pub total_live_dirs: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TreeCommitOutcome {
+    pub identities: HashMap<u64, (u32, u64)>,
+    pub ops_committed: usize,
+    pub bytes_written: u64,
+}
+
 /// High-level UDF 2.01 Sequential + VAT filesystem handle operating over any `OpticalDevice`.
 pub struct UdfVolume<D: OpticalDevice> {
     device: D,
@@ -90,6 +143,36 @@ impl<D: OpticalDevice> UdfVolume<D> {
 
     pub fn device(&mut self) -> &mut D {
         &mut self.device
+    }
+
+    pub fn root_virtual_lbn(&self) -> u32 {
+        self.root_icb.location.lbn
+    }
+
+    pub fn root_unique_id(&mut self) -> Result<u64> {
+        let icb = self.read_icb(self.root_icb.location)?;
+        Ok(icb.unique_id)
+    }
+
+    /// Ensure future allocated UDF UniqueIDs stay strictly above all observed on-disc UniqueIDs.
+    pub fn observe_unique_id(&mut self, uid: u64) {
+        self.next_unique_id = self.next_unique_id.max(uid.saturating_add(1));
+    }
+
+    /// Read a regular file directly by its virtual LBN (O(1) VAT lookup, independent of path renames).
+    pub fn read_file_by_v_lbn(&mut self, v_lbn: u32) -> Result<Vec<u8>> {
+        let part_ref = self
+            .vds
+            .virtual_part_ref
+            .unwrap_or(self.vds.physical_part_ref);
+        let icb = self.read_icb(LbAddr {
+            lbn: v_lbn,
+            partition_ref: part_ref,
+        })?;
+        if icb.file_type == file_type::DIRECTORY {
+            return Err(UdfError::IsADirectory(format!("vLBN {v_lbn}")));
+        }
+        self.read_icb_data(&icb)
     }
 
     /// Format a blank CD-R / DVD-R (or mock disc) with Windows Live File System–compatible
@@ -198,7 +281,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
 
         // P_rel = 1: Root Directory EFE (mapped by VAT[1] = 1) with inline parent FID
         let root_fids = vec![ParsedFid::new_parent(root_icb)];
-        let root_fid_bytes = encode_fid_stream(&root_fids, tag_serial, Some(1), 0);
+        let root_fid_bytes = encode_fid_stream(&root_fids, tag_serial, Some(1), 0)?;
         sectors[(PARTITION_START + 1) as usize] = build_efe_sector(
             tag_serial,
             1, // Virtual LBN 1
@@ -338,10 +421,20 @@ impl<D: OpticalDevice> UdfVolume<D> {
         let fsd_sec = device.read_sector(fsd_phys)?;
         let root_icb = parse_fsd_root_icb(&fsd_sec)?;
 
-        // 5. Determine next safe UniqueID (at least max(16, vat entries + 16))
+        // 5. Determine next safe UniqueID (max of LVID UniqueID, root UniqueID + 1, and vat entries + 16)
         let mut next_uid = 16u64;
         if let Some(ref v) = vat {
             next_uid = next_uid.max(v.entries.len() as u64 + 16);
+        }
+        if vds.integrity_extent.length >= SECTOR_SIZE as u32 {
+            if let Ok(lvid_sec) = device.read_sector(vds.integrity_extent.location) {
+                if let Some(tag) = DescriptorTag::parse(&lvid_sec) {
+                    if tag.tag_id == tag_id::LOGICAL_VOLUME_INTEGRITY_DESC {
+                        let lvid_uid = u64::from_le_bytes(lvid_sec[40..48].try_into().unwrap());
+                        next_uid = next_uid.max(lvid_uid);
+                    }
+                }
+            }
         }
 
         Ok(Self {
@@ -480,6 +573,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                 let mut out = Vec::with_capacity(total_len);
                 let mut cur_ads = icb.alloc_descriptors.clone();
                 let mut idx = 0usize;
+                let mut visited_aeds: HashSet<u32> = HashSet::new();
                 while idx + 8 <= cur_ads.len() && out.len() < total_len {
                     let ad = ShortAd::parse(&cur_ads[idx..idx + 8]);
                     idx += 8;
@@ -497,8 +591,14 @@ impl<D: OpticalDevice> UdfVolume<D> {
                             out.resize(out.len() + to_add, 0);
                         }
                         3 => {
-                            // Continuation Allocation Extent Descriptor (Tag 258)
-                            let aed_sec = device.read_sector(vds.partition_start + ad.position)?;
+                            // Continuation Allocation Extent Descriptor (Tag 258) with cycle/depth guard
+                            let aed_lba = vds.partition_start + ad.position;
+                            if visited_aeds.len() >= MAX_AED_DEPTH || !visited_aeds.insert(aed_lba) {
+                                return Err(UdfError::InvalidUdf(format!(
+                                    "AED continuation loop or depth limit exceeded at LBA {aed_lba}"
+                                )));
+                            }
+                            let aed_sec = device.read_sector(aed_lba)?;
                             let aed_len = u32::from_le_bytes(aed_sec[20..24].try_into().unwrap()) as usize;
                             cur_ads = aed_sec[24..(24 + aed_len).min(SECTOR_SIZE)].to_vec();
                             idx = 0;
@@ -513,6 +613,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                 let mut out = Vec::with_capacity(total_len);
                 let mut cur_ads = icb.alloc_descriptors.clone();
                 let mut idx = 0usize;
+                let mut visited_aeds: HashSet<u32> = HashSet::new();
                 while idx + 16 <= cur_ads.len() && out.len() < total_len {
                     let ad = LongAd::parse(&cur_ads[idx..idx + 16]);
                     idx += 16;
@@ -531,6 +632,11 @@ impl<D: OpticalDevice> UdfVolume<D> {
                         }
                         3 => {
                             let lba = Self::resolve_lba_raw(vds, vat, ad.location)?;
+                            if visited_aeds.len() >= MAX_AED_DEPTH || !visited_aeds.insert(lba) {
+                                return Err(UdfError::InvalidUdf(format!(
+                                    "AED continuation loop or depth limit exceeded at LBA {lba}"
+                                )));
+                            }
                             let aed_sec = device.read_sector(lba)?;
                             let aed_len = u32::from_le_bytes(aed_sec[20..24].try_into().unwrap()) as usize;
                             cur_ads = aed_sec[24..(24 + aed_len).min(SECTOR_SIZE)].to_vec();
@@ -690,6 +796,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                     is_dir,
                     size: 0,
                     virtual_lbn: fid.icb.location.lbn,
+                    unique_id: 0,
                     modify_time: UdfTimestamp::from_unix_secs(0, 0),
                     deleted: true,
                 });
@@ -700,6 +807,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                     is_dir: child_icb.file_type == file_type::DIRECTORY,
                     size: child_icb.information_length,
                     virtual_lbn: fid.icb.location.lbn,
+                    unique_id: child_icb.unique_id,
                     modify_time: child_icb.modify_time,
                     deleted: false,
                 });
@@ -759,6 +867,12 @@ impl<D: OpticalDevice> UdfVolume<D> {
             .as_ref()
             .ok_or_else(|| UdfError::ReadOnly("Volume has no loaded VAT".into()))?
             .clone();
+        if !orig_vat.is_udf201 {
+            return Err(UdfError::ReadOnly(
+                "Legacy UDF 1.50 VAT volume is read-only to avoid incompatible revision upgrade"
+                    .into(),
+            ));
+        }
 
         let cfg = self.device.get_configuration()?;
         let track = self.device.active_track_info()?;
@@ -772,14 +886,12 @@ impl<D: OpticalDevice> UdfVolume<D> {
             )));
         }
 
-        // Ensure drive is configured for Incremental / Variable Packet writing.
-        self.device.set_write_params_incremental(cfg.current_profile)?;
-
         let nwa_abs = track.next_writable_address;
         let mut cur_phys_lbn = nwa_abs - self.vds.partition_start;
         let mut out_sectors: Vec<[u8; SECTOR_SIZE]> = Vec::new();
         let ts = UdfTimestamp::now_utc();
         let tag_serial = self.vds.tag_serial;
+        let mut next_uid = self.next_unique_id;
 
         let mut new_vat = orig_vat.clone();
         new_vat.is_udf201 = true;
@@ -851,12 +963,13 @@ impl<D: OpticalDevice> UdfVolume<D> {
                     // Allocate a new Virtual LBN for the new directory
                     let new_dir_v = new_vat.entries.len() as u32;
                     new_vat.entries.push(0xFFFF_FFFF); // filled when dirty_dirs are flushed
-                    let uid = self.next_unique_id;
-                    self.next_unique_id += 1;
+                    let uid = next_uid;
+                    next_uid += 1;
 
                     let parent_uid = dirty_dirs.get(&parent_v).unwrap().1;
                     let parent_icb_ad = make_virtual_icb_ad(parent_v, virt_part_ref, parent_uid);
                     let child_icb_ad = make_virtual_icb_ad(new_dir_v, virt_part_ref, uid);
+                    let child_fid = ParsedFid::try_new_entry(name, true, child_icb_ad)?;
 
                     // Create new directory in dirty_dirs with its parent FID
                     dirty_dirs.insert(new_dir_v, (1, uid, vec![ParsedFid::new_parent(parent_icb_ad)]));
@@ -864,7 +977,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                     // Add entry to parent directory & increment parent link count (subdirectory '..' link)
                     let (plink, _, pfids) = dirty_dirs.get_mut(&parent_v).unwrap();
                     *plink = plink.saturating_add(1);
-                    pfids.push(ParsedFid::new_entry(name, true, child_icb_ad));
+                    pfids.push(child_fid);
                     new_vat.num_dirs = new_vat.num_dirs.saturating_add(1);
                 }
 
@@ -900,8 +1013,8 @@ impl<D: OpticalDevice> UdfVolume<D> {
                                 })
                                 .map(|i| i.unique_id)
                                 .unwrap_or_else(|_| {
-                                    let u = self.next_unique_id;
-                                    self.next_unique_id += 1;
+                                    let u = next_uid;
+                                    next_uid += 1;
                                     u
                                 });
                             (v, old_uid, false)
@@ -909,10 +1022,16 @@ impl<D: OpticalDevice> UdfVolume<D> {
                         None => {
                             let v = new_vat.entries.len() as u32;
                             new_vat.entries.push(0xFFFF_FFFF);
-                            let u = self.next_unique_id;
-                            self.next_unique_id += 1;
+                            let u = next_uid;
+                            next_uid += 1;
                             (v, u, true)
                         }
+                    };
+                    let new_file_fid = if is_new_file {
+                        let icb_ad = make_virtual_icb_ad(file_v, virt_part_ref, file_uid);
+                        Some(ParsedFid::try_new_entry(name, false, icb_ad)?)
+                    } else {
+                        None
                     };
 
                     // Emit file payload + EFE
@@ -981,10 +1100,9 @@ impl<D: OpticalDevice> UdfVolume<D> {
                     out_sectors.push(efe_sec);
                     new_vat.entries[file_v as usize] = efe_phys_lbn;
 
-                    if is_new_file {
-                        let icb_ad = make_virtual_icb_ad(file_v, virt_part_ref, file_uid);
+                    if let Some(fid) = new_file_fid {
                         let (_, _, pfids) = dirty_dirs.get_mut(&parent_v).unwrap();
-                        pfids.push(ParsedFid::new_entry(name, false, icb_ad));
+                        pfids.push(fid);
                         new_vat.num_files = new_vat.num_files.saturating_add(1);
                     }
                 }
@@ -1073,6 +1191,9 @@ impl<D: OpticalDevice> UdfVolume<D> {
                         (pfids[src_idx].is_directory(), pfids[src_idx].icb)
                     };
 
+                    // Validate destination name before mutating source/dest FIDs
+                    let dst_fid = ParsedFid::try_new_entry(dst_name, is_dir, child_icb)?;
+
                     // Handle existing target at destination (POSIX overwrite-on-rename for files)
                     let existing_dst = {
                         let (_, _, dfids) = dirty_dirs.get(&dst_parent_v).unwrap();
@@ -1113,7 +1234,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                     // Add new FID at destination parent
                     let dst_parent_uid = {
                         let (dlink, duid, dfids) = dirty_dirs.get_mut(&dst_parent_v).unwrap();
-                        dfids.push(ParsedFid::new_entry(dst_name, is_dir, child_icb));
+                        dfids.push(dst_fid);
                         if is_dir && src_parent_v != dst_parent_v {
                             *dlink = dlink.saturating_add(1);
                         }
@@ -1152,7 +1273,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
 
             let total_fid_bytes: usize = fids.iter().map(|f| f.encoded_len()).sum();
             let (efe_sec, efe_phys_lbn) = if total_fid_bytes <= MAX_INLINE_EFE_BYTES {
-                let fid_stream = encode_fid_stream(fids, tag_serial, Some(dir_v), 0);
+                let fid_stream = encode_fid_stream(fids, tag_serial, Some(dir_v), 0)?;
                 let phys = cur_phys_lbn;
                 cur_phys_lbn += 1;
                 let sec = build_efe_sector(
@@ -1171,7 +1292,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                 (sec, phys)
             } else {
                 let fid_start_phys = cur_phys_lbn;
-                let fid_stream = encode_fid_stream(fids, tag_serial, None, fid_start_phys);
+                let fid_stream = encode_fid_stream(fids, tag_serial, None, fid_start_phys)?;
                 let fid_sectors = fid_stream.len().div_ceil(SECTOR_SIZE);
                 for i in 0..fid_sectors {
                     let mut sec = [0u8; SECTOR_SIZE];
@@ -1211,12 +1332,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
         // transaction ends on an exact 16-sector ECC block boundary AND the VAT ICB lands on the
         // very last recorded sector (ensuring instant recognition by Windows udfs.sys & macOS mount_udf).
         if cfg.current_profile.is_dvd() {
-            let vat_payload_len = 152 + new_vat.entries.len() * 4;
-            let vat_sec_count = if vat_payload_len <= SECTOR_SIZE - 176 {
-                1usize
-            } else {
-                vat_payload_len.div_ceil(SECTOR_SIZE) + 1
-            };
+            let vat_sec_count = vat_sector_count(&new_vat);
             let end_lba = nwa_abs as usize + out_sectors.len() + vat_sec_count;
             let rem = end_lba % 16;
             if rem != 0 {
@@ -1230,6 +1346,17 @@ impl<D: OpticalDevice> UdfVolume<D> {
         let (vat_secs, new_vat_icb_phys_lbn) =
             build_vat_sectors(&new_vat, cur_phys_lbn, tag_serial, ts);
         out_sectors.extend(vat_secs);
+
+        // Pre-flight WORM space check BEFORE sending any mode-select or write command to the drive!
+        if out_sectors.len() > track.free_blocks as usize {
+            return Err(UdfError::NoSpace {
+                needed_sectors: out_sectors.len() as u32,
+                free_sectors: track.free_blocks,
+            });
+        }
+
+        // Ensure drive is configured for Incremental / Variable Packet writing.
+        self.device.set_write_params_incremental(cfg.current_profile)?;
 
         // Write the entire transaction sequentially at NWA and synchronize cache!
         let mut flat = Vec::with_capacity(out_sectors.len() * SECTOR_SIZE);
@@ -1250,7 +1377,378 @@ impl<D: OpticalDevice> UdfVolume<D> {
 
         self.vat = Some(new_vat);
         self.vat_icb_phys_lbn = Some(new_vat_icb_phys_lbn);
+        self.next_unique_id = next_uid;
         Ok(())
+    }
+
+    /// Commit a declarative filesystem tree delta (dirty files + rebuilt dirty directory FID streams
+    /// + freed virtual LBNs) in ONE sequential write + ONE VAT update!
+    ///
+    /// Unlike imperative path-diffing (`commit_batch`), this operates directly on node identities
+    /// (`v_lbn`, `unique_id`), eliminating path-collision / rename-cycle / delete-recreate ordering bugs
+    /// and compacting obsolete deleted FIDs out of rewritten directories.
+    pub fn commit_tree(&mut self, plan: &TreeCommitPlan) -> Result<TreeCommitOutcome> {
+        if plan.file_writes.is_empty()
+            && plan.dir_writes.is_empty()
+            && plan.freed_v_lbns.is_empty()
+        {
+            return Ok(TreeCommitOutcome {
+                identities: plan.existing_identities.clone(),
+                ops_committed: 0,
+                bytes_written: 0,
+            });
+        }
+
+        let virt_part_ref = self.vds.virtual_part_ref.ok_or_else(|| {
+            UdfError::ReadOnly("Volume has no Virtual Partition (VAT); cannot append".into())
+        })?;
+        let phys_part_ref = self.vds.physical_part_ref;
+        let orig_vat = self
+            .vat
+            .as_ref()
+            .ok_or_else(|| UdfError::ReadOnly("Volume has no loaded VAT".into()))?
+            .clone();
+        if !orig_vat.is_udf201 {
+            return Err(UdfError::ReadOnly(
+                "Legacy UDF 1.50 VAT volume is read-only to avoid incompatible revision upgrade"
+                    .into(),
+            ));
+        }
+
+        let cfg = self.device.get_configuration()?;
+        let track = self.device.active_track_info()?;
+        if !track.nwa_valid {
+            return Err(UdfError::ReadOnly(
+                "Track NWA is not valid (disc finalized)".into(),
+            ));
+        }
+        if track.next_writable_address < self.vds.partition_start {
+            return Err(UdfError::InvalidUdf(format!(
+                "NWA {} is before partition start {}",
+                track.next_writable_address, self.vds.partition_start
+            )));
+        }
+
+        let nwa_abs = track.next_writable_address;
+        let mut cur_phys_lbn = nwa_abs - self.vds.partition_start;
+        let mut out_sectors: Vec<[u8; SECTOR_SIZE]> = Vec::new();
+        let now_ts = UdfTimestamp::now_utc();
+        let tag_serial = self.vds.tag_serial;
+        let mut next_uid = self.next_unique_id;
+
+        let mut new_vat = orig_vat.clone();
+        new_vat.is_udf201 = true;
+        new_vat.min_read_rev = UDF_REV_201;
+        new_vat.min_write_rev = UDF_REV_201;
+        new_vat.max_write_rev = UDF_REV_201;
+        new_vat.prev_vat_lbn = self.vat_icb_phys_lbn.unwrap_or(NO_PREV_VAT);
+
+        let mut identities = plan.existing_identities.clone();
+
+        // Pre-allocate (v_lbn, unique_id) for every new file and directory so all cross-references
+        // in directory FIDs resolve cleanly in a single pass.
+        for f in &plan.file_writes {
+            let v_lbn = match f.v_lbn {
+                Some(v) => v,
+                None => {
+                    let v = new_vat.entries.len() as u32;
+                    new_vat.entries.push(0xFFFF_FFFF);
+                    v
+                }
+            };
+            let uid = match f.unique_id {
+                Some(u) => {
+                    next_uid = next_uid.max(u.saturating_add(1));
+                    u
+                }
+                None => {
+                    let u = next_uid;
+                    next_uid += 1;
+                    u
+                }
+            };
+            identities.insert(f.node_id, (v_lbn, uid));
+        }
+
+        for d in &plan.dir_writes {
+            let v_lbn = match d.v_lbn {
+                Some(v) => v,
+                None => {
+                    let v = new_vat.entries.len() as u32;
+                    new_vat.entries.push(0xFFFF_FFFF);
+                    v
+                }
+            };
+            let uid = match d.unique_id {
+                Some(u) => {
+                    next_uid = next_uid.max(u.saturating_add(1));
+                    u
+                }
+                None => {
+                    let u = next_uid;
+                    next_uid += 1;
+                    u
+                }
+            };
+            identities.insert(d.node_id, (v_lbn, uid));
+        }
+
+        // 1. Emit new / modified regular files
+        let mut bytes_written: u64 = 0;
+        for f in &plan.file_writes {
+            let (file_v, file_uid) = identities[&f.node_id];
+            let file_ts = if f.mtime_sec > 0 {
+                UdfTimestamp::from_unix_secs(f.mtime_sec, 0)
+            } else {
+                now_ts
+            };
+            bytes_written = bytes_written.saturating_add(f.data.len() as u64);
+
+            let (efe_sec, efe_phys_lbn) = if f.data.len() <= MAX_INLINE_EFE_BYTES {
+                let phys = cur_phys_lbn;
+                cur_phys_lbn += 1;
+                let sec = build_efe_sector(
+                    tag_serial,
+                    file_v,
+                    file_type::REGULAR_FILE,
+                    alloc_type::INLINE,
+                    FILE_PERMISSIONS,
+                    1,
+                    f.data.len() as u64,
+                    0,
+                    file_ts,
+                    file_uid,
+                    &f.data,
+                );
+                (sec, phys)
+            } else {
+                let data_start_lbn = cur_phys_lbn;
+                let data_sectors = f.data.len().div_ceil(SECTOR_SIZE);
+                for i in 0..data_sectors {
+                    let mut sec = [0u8; SECTOR_SIZE];
+                    let s = i * SECTOR_SIZE;
+                    let e = (s + SECTOR_SIZE).min(f.data.len());
+                    sec[..e - s].copy_from_slice(&f.data[s..e]);
+                    out_sectors.push(sec);
+                    cur_phys_lbn += 1;
+                }
+
+                let mut ad_bytes = Vec::new();
+                let mut rem = f.data.len();
+                let mut ext_lbn = data_start_lbn;
+                while rem > 0 {
+                    let chunk = rem.min(MAX_SINGLE_EXTENT_BYTES);
+                    let ad = LongAd::new_recorded(chunk as u32, ext_lbn, phys_part_ref);
+                    let mut raw = [0u8; 16];
+                    ad.write(&mut raw);
+                    ad_bytes.extend_from_slice(&raw);
+                    ext_lbn += chunk.div_ceil(SECTOR_SIZE) as u32;
+                    rem -= chunk;
+                }
+
+                let phys = cur_phys_lbn;
+                cur_phys_lbn += 1;
+                let sec = build_efe_sector(
+                    tag_serial,
+                    file_v,
+                    file_type::REGULAR_FILE,
+                    alloc_type::LONG_AD,
+                    FILE_PERMISSIONS,
+                    1,
+                    f.data.len() as u64,
+                    data_sectors as u64,
+                    file_ts,
+                    file_uid,
+                    &ad_bytes,
+                );
+                (sec, phys)
+            };
+
+            out_sectors.push(efe_sec);
+            if (file_v as usize) >= new_vat.entries.len() {
+                return Err(UdfError::InvalidUdf(format!(
+                    "File virtual LBN {file_v} out of VAT bounds"
+                )));
+            }
+            new_vat.entries[file_v as usize] = efe_phys_lbn;
+        }
+
+        // 2. Emit every dirty directory directly from its final live child set (compacting deleted FIDs)
+        for d in &plan.dir_writes {
+            let (dir_v, dir_uid) = identities[&d.node_id];
+            let (parent_v, parent_uid) = *identities.get(&d.parent_node_id).ok_or_else(|| {
+                UdfError::InvalidUdf(format!(
+                    "Missing parent identity for dir node {}",
+                    d.node_id
+                ))
+            })?;
+            let dir_ts = if d.mtime_sec > 0 {
+                UdfTimestamp::from_unix_secs(d.mtime_sec, 0)
+            } else {
+                now_ts
+            };
+
+            let parent_icb_ad = make_virtual_icb_ad(parent_v, virt_part_ref, parent_uid);
+            let mut fids = Vec::with_capacity(1 + d.children.len());
+            fids.push(ParsedFid::new_parent(parent_icb_ad));
+
+            let mut subdir_count: u16 = 0;
+            for child in &d.children {
+                if child.is_dir {
+                    subdir_count = subdir_count.saturating_add(1);
+                }
+                let &(child_v, child_uid) = identities.get(&child.node_id).ok_or_else(|| {
+                    UdfError::InvalidUdf(format!(
+                        "Missing child identity for '{}' (node {})",
+                        child.name, child.node_id
+                    ))
+                })?;
+                let child_icb_ad = make_virtual_icb_ad(child_v, virt_part_ref, child_uid);
+                fids.push(ParsedFid::try_new_entry(
+                    &child.name,
+                    child.is_dir,
+                    child_icb_ad,
+                )?);
+            }
+
+            let link_count = 1u16.saturating_add(subdir_count);
+            let total_fid_bytes: usize = fids.iter().map(|f| f.encoded_len()).sum();
+            let (efe_sec, efe_phys_lbn) = if total_fid_bytes <= MAX_INLINE_EFE_BYTES {
+                let fid_stream = encode_fid_stream(&fids, tag_serial, Some(dir_v), 0)?;
+                let phys = cur_phys_lbn;
+                cur_phys_lbn += 1;
+                let sec = build_efe_sector(
+                    tag_serial,
+                    dir_v,
+                    file_type::DIRECTORY,
+                    alloc_type::INLINE,
+                    DIR_PERMISSIONS,
+                    link_count,
+                    fid_stream.len() as u64,
+                    0,
+                    dir_ts,
+                    dir_uid,
+                    &fid_stream,
+                );
+                (sec, phys)
+            } else {
+                let fid_start_phys = cur_phys_lbn;
+                let fid_stream = encode_fid_stream(&fids, tag_serial, None, fid_start_phys)?;
+                let fid_sectors = fid_stream.len().div_ceil(SECTOR_SIZE);
+                for i in 0..fid_sectors {
+                    let mut sec = [0u8; SECTOR_SIZE];
+                    let s = i * SECTOR_SIZE;
+                    let e = (s + SECTOR_SIZE).min(fid_stream.len());
+                    sec[..e - s].copy_from_slice(&fid_stream[s..e]);
+                    out_sectors.push(sec);
+                    cur_phys_lbn += 1;
+                }
+                let ad = LongAd::new_recorded(
+                    fid_stream.len() as u32,
+                    fid_start_phys,
+                    phys_part_ref,
+                );
+                let mut ad_bytes = [0u8; 16];
+                ad.write(&mut ad_bytes);
+
+                let phys = cur_phys_lbn;
+                cur_phys_lbn += 1;
+                let sec = build_efe_sector(
+                    tag_serial,
+                    dir_v,
+                    file_type::DIRECTORY,
+                    alloc_type::LONG_AD,
+                    DIR_PERMISSIONS,
+                    link_count,
+                    fid_stream.len() as u64,
+                    fid_sectors as u64,
+                    dir_ts,
+                    dir_uid,
+                    &ad_bytes,
+                );
+                (sec, phys)
+            };
+
+            out_sectors.push(efe_sec);
+            if (dir_v as usize) >= new_vat.entries.len() {
+                return Err(UdfError::InvalidUdf(format!(
+                    "Dir virtual LBN {dir_v} out of VAT bounds"
+                )));
+            }
+            new_vat.entries[dir_v as usize] = efe_phys_lbn;
+        }
+
+        // 3. Free unreachable previously-committed VAT entries (never touching FSD, root, or live entries)
+        let mut protected_v_lbns: HashSet<u32> = identities.values().map(|&(v, _)| v).collect();
+        protected_v_lbns.insert(self.root_icb.location.lbn);
+        if Some(self.vds.fsd_location.location.partition_ref) == self.vds.virtual_part_ref {
+            protected_v_lbns.insert(self.vds.fsd_location.location.lbn);
+        }
+        let mut freed_count = 0usize;
+        for &dead_v in &plan.freed_v_lbns {
+            if !protected_v_lbns.contains(&dead_v) && (dead_v as usize) < new_vat.entries.len() {
+                new_vat.entries[dead_v as usize] = 0xFFFF_FFFF;
+                freed_count += 1;
+            }
+        }
+
+        new_vat.num_files = plan.total_live_files;
+        new_vat.num_dirs = plan.total_live_dirs.max(1);
+
+        // 4. DVD 16-sector ECC pre-VAT alignment
+        if cfg.current_profile.is_dvd() {
+            let vat_sec_count = vat_sector_count(&new_vat);
+            let end_lba = nwa_abs as usize + out_sectors.len() + vat_sec_count;
+            let rem = end_lba % 16;
+            if rem != 0 {
+                let pad = 16 - rem;
+                out_sectors.resize(out_sectors.len() + pad, [0u8; SECTOR_SIZE]);
+                cur_phys_lbn += pad as u32;
+            }
+        }
+
+        // 5. Emit VAT at tail
+        let (vat_secs, new_vat_icb_phys_lbn) =
+            build_vat_sectors(&new_vat, cur_phys_lbn, tag_serial, now_ts);
+        out_sectors.extend(vat_secs);
+
+        // 6. Hard pre-flight WORM space check BEFORE touching the drive!
+        if out_sectors.len() > track.free_blocks as usize {
+            return Err(UdfError::NoSpace {
+                needed_sectors: out_sectors.len() as u32,
+                free_sectors: track.free_blocks,
+            });
+        }
+
+        self.device
+            .set_write_params_incremental(cfg.current_profile)?;
+
+        let mut flat = Vec::with_capacity(out_sectors.len() * SECTOR_SIZE);
+        for s in &out_sectors {
+            flat.extend_from_slice(s);
+        }
+        if let Some(p) = self.device.progress() {
+            p.begin("正在顺序刻录数据与 VAT...", flat.len() as u64);
+        }
+        self.device.write_sectors(nwa_abs, &flat)?;
+        if let Some(p) = self.device.progress() {
+            p.set_phase("正在刷新光驱缓存...");
+        }
+        self.device.synchronize_cache()?;
+        if let Some(p) = self.device.progress() {
+            p.clear();
+        }
+
+        self.vat = Some(new_vat);
+        self.vat_icb_phys_lbn = Some(new_vat_icb_phys_lbn);
+        self.next_unique_id = next_uid;
+
+        let ops_committed = plan.file_writes.len() + plan.dir_writes.len() + freed_count;
+        Ok(TreeCommitOutcome {
+            identities,
+            ops_committed,
+            bytes_written,
+        })
     }
 
     /// Close the current session (compat eject for legacy players/macOS Finder) or finalize the disc.
@@ -1274,14 +1772,15 @@ impl<D: OpticalDevice> UdfVolume<D> {
                 if nwa < min_end_lba && nwa >= self.vds.partition_start {
                     let ts = UdfTimestamp::now_utc();
                     let tag_serial = self.vds.tag_serial;
-                    let vat_payload_len = 152 + vat.entries.len() * 4;
-                    let vat_sector_count = if vat_payload_len <= SECTOR_SIZE - 176 {
-                        1u32
-                    } else {
-                        vat_payload_len.div_ceil(SECTOR_SIZE) as u32 + 1
-                    };
+                    let vat_sector_count = vat_sector_count(&vat) as u32;
 
                     let target_total = (min_end_lba - nwa).max(vat_sector_count);
+                    if target_total > track.free_blocks {
+                        return Err(UdfError::NoSpace {
+                            needed_sectors: target_total,
+                            free_sectors: track.free_blocks,
+                        });
+                    }
                     let pad_before_vat = target_total - vat_sector_count;
                     let mut sectors = vec![[0u8; SECTOR_SIZE]; pad_before_vat as usize];
 

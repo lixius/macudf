@@ -43,9 +43,9 @@ const NFS3ERR_ISDIR: u32 = 21;
 const NFS3ERR_INVAL: u32 = 22;
 const NFS3ERR_NOSPC: u32 = 28;
 const NFS3ERR_ROFS: u32 = 30;
+const NFS3ERR_NAMETOOLONG: u32 = 63;
 const NFS3ERR_NOTEMPTY: u32 = 66;
 const NFS3ERR_STALE: u32 = 70;
-const NFS3ERR_NOTSUPP: u32 = 10004;
 
 fn vfs_err_to_nfs3(e: &VfsError) -> u32 {
     match e {
@@ -55,6 +55,7 @@ fn vfs_err_to_nfs3(e: &VfsError) -> u32 {
         VfsError::IsADirectory => NFS3ERR_ISDIR,
         VfsError::DirectoryNotEmpty => NFS3ERR_NOTEMPTY,
         VfsError::InvalidInput(_) => NFS3ERR_INVAL,
+        VfsError::NameTooLong => NFS3ERR_NAMETOOLONG,
         VfsError::PermissionDenied => NFS3ERR_ACCES,
         VfsError::ReadOnly => NFS3ERR_ROFS,
         VfsError::NoSpace => NFS3ERR_NOSPC,
@@ -263,16 +264,35 @@ fn parse_sattr3(r: &mut XdrReader<'_>) -> Option<(Option<u64>, Option<i64>)> {
     Some((size, mtime))
 }
 
-fn read_rpc_record(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
+enum RpcReadOutcome {
+    Message(Vec<u8>),
+    IdleTimeout,
+    Eof,
+}
+
+fn read_rpc_record(stream: &mut TcpStream) -> std::io::Result<RpcReadOutcome> {
     let mut msg = Vec::new();
     loop {
         let mut hdr = [0u8; 4];
-        match stream.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && msg.is_empty() => {
-                return Ok(None);
+        // Read first byte separately when idle so a read timeout between records never desynchronizes
+        // the TCP framing stream mid-record!
+        if msg.is_empty() {
+            match stream.read(&mut hdr[0..1]) {
+                Ok(0) => return Ok(RpcReadOutcome::Eof),
+                Ok(1) => {
+                    stream.read_exact(&mut hdr[1..4])?;
+                }
+                Ok(_) => unreachable!(),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(RpcReadOutcome::IdleTimeout);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        } else {
+            stream.read_exact(&mut hdr)?;
         }
         let word = u32::from_be_bytes(hdr);
         let last_frag = (word & 0x8000_0000) != 0;
@@ -287,7 +307,7 @@ fn read_rpc_record(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
         msg.resize(start + len, 0);
         stream.read_exact(&mut msg[start..])?;
         if last_frag {
-            return Ok(Some(msg));
+            return Ok(RpcReadOutcome::Message(msg));
         }
     }
 }
@@ -332,6 +352,12 @@ fn handle_mount_proc(proc_num: u32, r: &mut XdrReader<'_>, w: &mut XdrWriter) {
     }
 }
 
+enum NfsProcOutcome {
+    Ok,
+    GarbageArgs,
+    ProcUnavail,
+}
+
 fn handle_nfs_proc<D: OpticalDevice>(
     fs: &Arc<Mutex<OverlayFs<D>>>,
     proc_num: u32,
@@ -339,14 +365,14 @@ fn handle_nfs_proc<D: OpticalDevice>(
     w: &mut XdrWriter,
     uid: u32,
     gid: u32,
-) -> bool {
+) -> NfsProcOutcome {
     match proc_num {
-        0 => true, // NULL
+        0 => NfsProcOutcome::Ok, // NULL
         1 => {
             // GETATTR
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let guard = fs.lock().unwrap();
             match guard.getattr(ino) {
@@ -356,17 +382,17 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 }
                 Err(e) => w.write_u32(vfs_err_to_nfs3(&e)),
             }
-            true
+            NfsProcOutcome::Ok
         }
         2 => {
             // SETATTR
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some((size, mtime)) = parse_sattr3(r) else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             // guard (sattrguard3)
             if r.read_u32().unwrap_or(0) != 0 {
@@ -385,17 +411,17 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_wcc_data(post.as_ref(), uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         3 => {
             // LOOKUP
             let Some(dir_ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(name) = r.read_string() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let guard = fs.lock().unwrap();
             let dir_attr = guard.getattr(dir_ino).ok();
@@ -411,20 +437,20 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_post_op_attr(dir_attr.as_ref(), uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         4 => {
             // ACCESS
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let req = r.read_u32().unwrap_or(0x3F);
             let guard = fs.lock().unwrap();
             match guard.getattr(ino) {
                 Ok(attr) => {
-                    let allowed = if guard.is_read_only() {
+                    let allowed = if guard.is_read_only() || guard.is_draining() {
                         req & (0x01 | 0x02 | 0x20) // READ | LOOKUP | EXECUTE
                     } else {
                         req & 0x3F
@@ -438,20 +464,20 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_post_op_attr(None, uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         6 => {
             // READ
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(offset) = r.read_u64() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let Some(count) = r.read_u32() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let mut guard = fs.lock().unwrap();
             match guard.read(ino, offset, (count as usize).min(1024 * 1024)) {
@@ -471,26 +497,26 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_post_op_attr(attr.as_ref(), uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         7 => {
             // WRITE
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(offset) = r.read_u64() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let Some(_count) = r.read_u32() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let Some(_stable) = r.read_u32() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let Some(data) = r.read_opaque() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let mut guard = fs.lock().unwrap();
             match guard.write(ino, offset, data) {
@@ -508,20 +534,20 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_wcc_data(post.as_ref(), uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         8 => {
             // CREATE
             let Some(dir_ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(name) = r.read_string() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let Some(mode) = r.read_u32() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let sattr = match mode {
                 0 | 1 => parse_sattr3(r), // UNCHECKED / GUARDED
@@ -530,10 +556,10 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     let _ = r.skip_bytes(8);
                     Some((None, None))
                 }
-                _ => return false,
+                _ => return NfsProcOutcome::GarbageArgs,
             };
             let Some((size_opt, mtime_opt)) = sattr else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
 
             let mut guard = fs.lock().unwrap();
@@ -565,17 +591,17 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_wcc_data(dir_post.as_ref(), uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         9 => {
             // MKDIR
             let Some(dir_ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(name) = r.read_string() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let _ = parse_sattr3(r);
             let mut guard = fs.lock().unwrap();
@@ -594,17 +620,17 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_wcc_data(dir_post.as_ref(), uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         12 => {
             // REMOVE
             let Some(dir_ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(name) = r.read_string() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let mut guard = fs.lock().unwrap();
             match guard.unlink(dir_ino, &name) {
@@ -619,17 +645,17 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_wcc_data(dir_post.as_ref(), uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         13 => {
             // RMDIR
             let Some(dir_ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(name) = r.read_string() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let mut guard = fs.lock().unwrap();
             match guard.rmdir(dir_ino, &name) {
@@ -644,7 +670,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     w.write_wcc_data(dir_post.as_ref(), uid, gid);
                 }
             }
-            true
+            NfsProcOutcome::Ok
         }
         14 => {
             // RENAME
@@ -652,19 +678,19 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(from_name) = r.read_string() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let Some(to_dir) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(to_name) = r.read_string() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let mut guard = fs.lock().unwrap();
             let rc = guard.rename(from_dir, &from_name, to_dir, &to_name);
@@ -676,7 +702,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
             }
             w.write_wcc_data(from_post.as_ref(), uid, gid);
             w.write_wcc_data(to_post.as_ref(), uid, gid);
-            true
+            NfsProcOutcome::Ok
         }
         16 | 17 => {
             // READDIR (16) and READDIRPLUS (17)
@@ -684,10 +710,10 @@ fn handle_nfs_proc<D: OpticalDevice>(
             let Some(dir_ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let Some(cookie) = r.read_u64() else {
-                return false;
+                return NfsProcOutcome::GarbageArgs;
             };
             let _ = r.skip_bytes(8); // cookieverf
             let max_bytes = if is_plus {
@@ -703,7 +729,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 Err(e) => {
                     w.write_u32(vfs_err_to_nfs3(&e));
                     w.write_post_op_attr(None, uid, gid);
-                    return true;
+                    return NfsProcOutcome::Ok;
                 }
             };
             let parent_attr = guard.lookup(dir_ino, "..").unwrap_or(dir_attr);
@@ -712,7 +738,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 Err(e) => {
                     w.write_u32(vfs_err_to_nfs3(&e));
                     w.write_post_op_attr(Some(&dir_attr), uid, gid);
-                    return true;
+                    return NfsProcOutcome::Ok;
                 }
             };
 
@@ -752,14 +778,14 @@ fn handle_nfs_proc<D: OpticalDevice>(
             }
             w.write_bool(false); // end of entry list
             w.write_bool(eof);
-            true
+            NfsProcOutcome::Ok
         }
         18 => {
             // FSSTAT
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let guard = fs.lock().unwrap();
             let attr = guard.getattr(ino).ok();
@@ -773,14 +799,14 @@ fn handle_nfs_proc<D: OpticalDevice>(
             w.write_u64(sf.free_files);
             w.write_u64(sf.free_files);
             w.write_u32(0); // invarsec
-            true
+            NfsProcOutcome::Ok
         }
         19 => {
             // FSINFO
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let guard = fs.lock().unwrap();
             let attr = guard.getattr(ino).ok();
@@ -797,14 +823,14 @@ fn handle_nfs_proc<D: OpticalDevice>(
             w.write_u32(1); // time_delta.seconds
             w.write_u32(0); // time_delta.nseconds
             w.write_u32(0x0018); // FSF3_HOMOGENEOUS | FSF3_CANSETTIME
-            true
+            NfsProcOutcome::Ok
         }
         20 => {
             // PATHCONF
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let guard = fs.lock().unwrap();
             let attr = guard.getattr(ino).ok();
@@ -816,14 +842,14 @@ fn handle_nfs_proc<D: OpticalDevice>(
             w.write_bool(true);  // chown_restricted
             w.write_bool(false); // case_insensitive
             w.write_bool(true);  // case_preserving
-            true
+            NfsProcOutcome::Ok
         }
         21 => {
             // COMMIT
             let Some(ino) = r.read_fh() else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
-                return true;
+                return NfsProcOutcome::Ok;
             };
             let _offset = r.read_u64();
             let _count = r.read_u32();
@@ -832,12 +858,9 @@ fn handle_nfs_proc<D: OpticalDevice>(
             w.write_u32(NFS3_OK);
             w.write_wcc_data(post.as_ref(), uid, gid);
             w.write_fixed(&WRITE_VERF);
-            true
+            NfsProcOutcome::Ok
         }
-        _ => {
-            w.write_u32(NFS3ERR_NOTSUPP);
-            true
-        }
+        _ => NfsProcOutcome::ProcUnavail,
     }
 }
 
@@ -863,14 +886,9 @@ fn serve_connection<D: OpticalDevice>(
     let debug = std::env::var_os("MACUDF_NFS_DEBUG").is_some();
     while !stop.load(Ordering::Relaxed) {
         let req = match read_rpc_record(&mut stream) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => break,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
+            Ok(RpcReadOutcome::Message(bytes)) => bytes,
+            Ok(RpcReadOutcome::IdleTimeout) => continue,
+            Ok(RpcReadOutcome::Eof) => break,
             Err(_) => break,
         };
 
@@ -900,14 +918,19 @@ fn serve_connection<D: OpticalDevice>(
             }
             PROG_NFS => {
                 write_rpc_reply_header(&mut w, xid, SUCCESS);
-                let ok = handle_nfs_proc(&fs, proc_num, &mut r, &mut w, uid, gid);
-                if !ok {
-                    w.buf.clear();
-                    write_rpc_reply_header(&mut w, xid, GARBAGE_ARGS);
+                match handle_nfs_proc(&fs, proc_num, &mut r, &mut w, uid, gid) {
+                    NfsProcOutcome::Ok => {}
+                    NfsProcOutcome::GarbageArgs => {
+                        w.buf.clear();
+                        write_rpc_reply_header(&mut w, xid, GARBAGE_ARGS);
+                    }
+                    NfsProcOutcome::ProcUnavail => {
+                        w.buf.clear();
+                        write_rpc_reply_header(&mut w, xid, PROC_UNAVAIL);
+                    }
                 }
             }
             _ => {
-                let _ = PROC_UNAVAIL;
                 write_rpc_reply_header(&mut w, xid, PROG_UNAVAIL);
             }
         }

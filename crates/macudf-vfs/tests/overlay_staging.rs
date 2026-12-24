@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use macudf_mmc::{MockMediaKind, MockOpticalDevice};
 use macudf_udf::UdfVolume;
-use macudf_vfs::{OverlayFs, ROOT_INO};
+use macudf_vfs::{OverlayFs, ROOT_INO, VFileType, VfsError};
 
 #[test]
 fn overlay_staging_junk_filter_rename_delete_and_single_vat_commit() {
@@ -76,7 +78,411 @@ fn overlay_staging_junk_filter_rename_delete_and_single_vat_commit() {
     assert!(cold.read_file("/to_delete.txt").is_err());
     assert!(cold.read_file("/to_move.txt").is_err());
 
-    // Delete marker is visible with include_deleted = true
+    // Rewritten dirty directories compact out deleted FIDs cleanly (no bloat or filename leakage)
     let root_all = cold.list_dir("/", true).unwrap();
-    assert!(root_all.iter().any(|e| e.deleted && e.name == "to_delete.txt"));
+    assert!(!root_all.iter().any(|e| e.name == "to_delete.txt"));
+}
+
+/// Regression tests for every Finder sync-ordering / trash / rename bug found in v0.3.1 review.
+#[test]
+fn regression_finder_replace_dir_type_swap_rename_and_trash() {
+    // Case 1: Finder replacing folder `/a` (rm -rf /a; mkdir /a; write /a/new.txt)
+    {
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let mut vol = UdfVolume::format_blank(dev, "CASE1").unwrap();
+        vol.mkdir("/a").unwrap();
+        vol.write_file("/a/old.txt", b"old".to_vec()).unwrap();
+        let mut ov = OverlayFs::open(vol).unwrap();
+
+        ov.unlink(ov.resolve_path_ino("/a").unwrap(), "old.txt").unwrap();
+        ov.rmdir(ROOT_INO, "a").unwrap();
+        let a = ov.mkdir(ROOT_INO, "a").unwrap();
+        let f = ov.create(a.ino, "new.txt").unwrap();
+        ov.write(f.ino, 0, b"new").unwrap();
+        ov.sync_to_disc().unwrap();
+
+        let mut cold = UdfVolume::open(ov.into_volume().into_device()).unwrap();
+        assert_eq!(cold.read_file("/a/new.txt").unwrap(), b"new");
+        assert!(cold.read_file("/a/old.txt").is_err());
+    }
+
+    // Case 2: Delete committed empty dir `/b`, then create regular file `/b`
+    {
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let mut vol = UdfVolume::format_blank(dev, "CASE2").unwrap();
+        vol.mkdir("/b").unwrap();
+        let mut ov = OverlayFs::open(vol).unwrap();
+
+        ov.rmdir(ROOT_INO, "b").unwrap();
+        let f = ov.create(ROOT_INO, "b").unwrap();
+        ov.write(f.ino, 0, b"file now").unwrap();
+        ov.sync_to_disc().unwrap();
+
+        let mut cold = UdfVolume::open(ov.into_volume().into_device()).unwrap();
+        assert_eq!(cold.read_file("/b").unwrap(), b"file now");
+    }
+
+    // Case 3a: Rename non-empty dir `/b` over committed empty dir `/c`
+    // Case 3b: Rename EMPTY dir `/e1` over committed empty dir `/e2` (previously silently deleted!)
+    {
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let mut vol = UdfVolume::format_blank(dev, "CASE3").unwrap();
+        vol.mkdir("/b").unwrap();
+        vol.write_file("/b/keep.txt", b"keep".to_vec()).unwrap();
+        vol.mkdir("/c").unwrap();
+        vol.mkdir("/e1").unwrap();
+        vol.mkdir("/e2").unwrap();
+        let mut ov = OverlayFs::open(vol).unwrap();
+
+        ov.rename(ROOT_INO, "b", ROOT_INO, "c").unwrap();
+        ov.rename(ROOT_INO, "e1", ROOT_INO, "e2").unwrap();
+        ov.sync_to_disc().unwrap();
+
+        let mut cold = UdfVolume::open(ov.into_volume().into_device()).unwrap();
+        assert_eq!(cold.read_file("/c/keep.txt").unwrap(), b"keep");
+        assert!(cold.list_dir("/e2", false).unwrap().is_empty());
+        let root_names: Vec<String> = cold
+            .list_dir("/", false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(root_names, vec!["c".to_string(), "e2".to_string()]);
+    }
+
+    // Case 4: Move committed folder into `.Trashes`, AND Undo Trash (Cmd+Z) before sync,
+    // AND Trash + Sync + Untrash after sync!
+    {
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let mut vol = UdfVolume::format_blank(dev, "CASE4").unwrap();
+        vol.mkdir("/a").unwrap();
+        vol.write_file("/a/old.txt", b"old".to_vec()).unwrap();
+        vol.mkdir("/undo_me").unwrap();
+        vol.write_file("/undo_me/stay.txt", b"stay".to_vec()).unwrap();
+        let mut ov = OverlayFs::open(vol).unwrap();
+
+        let t = ov.mkdir(ROOT_INO, ".Trashes").unwrap();
+        let u = ov.mkdir(t.ino, "501").unwrap();
+
+        // Move `/undo_me` to Trash, then Undo back to `/` before sync -> should remain intact!
+        ov.rename(ROOT_INO, "undo_me", u.ino, "undo_me").unwrap();
+        ov.rename(u.ino, "undo_me", ROOT_INO, "undo_me").unwrap();
+
+        // Move `/a` to Trash and sync -> `/a` deleted on disc, no `.Trashes` error!
+        ov.rename(ROOT_INO, "a", u.ino, "a").unwrap();
+        ov.sync_to_disc().unwrap();
+
+        let mut cold = UdfVolume::open(ov.into_volume().into_device()).unwrap();
+        assert!(cold.list_dir("/a", false).is_err());
+        assert_eq!(cold.read_file("/undo_me/stay.txt").unwrap(), b"stay");
+    }
+
+    // Case 5: Atomic save out of `.TemporaryItems` (folder + file promoted to real tree)
+    {
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::DvdR { ecc_pad: true }, 16_384);
+        let vol = UdfVolume::format_blank(dev, "CASE5").unwrap();
+        let mut ov = OverlayFs::open(vol).unwrap();
+
+        let ti = ov.mkdir(ROOT_INO, ".TemporaryItems").unwrap();
+        let sub = ov.mkdir(ti.ino, "work").unwrap();
+        let doc = ov.create(sub.ino, "doc.txt").unwrap();
+        ov.write(doc.ino, 0, b"atomic payload").unwrap();
+        assert!(!ov.pending_summary().is_dirty());
+
+        // Move the entire folder out of `.TemporaryItems` to `/published`
+        ov.rename(ti.ino, "work", ROOT_INO, "published").unwrap();
+        assert!(ov.pending_summary().is_dirty());
+        ov.sync_to_disc().unwrap();
+
+        let mut cold = UdfVolume::open(ov.into_volume().into_device()).unwrap();
+        assert_eq!(cold.read_file("/published/doc.txt").unwrap(), b"atomic payload");
+    }
+}
+
+#[test]
+fn vfs_rejects_overlong_udf_names_and_worm_cow_out_of_space_and_preserves_dirty_staging() {
+    // 1. Overlong CS0 filename rejected at VFS create/mkdir/rename with ENAMETOOLONG
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 16_384);
+    let vol = UdfVolume::format_blank(dev, "GUARD").unwrap();
+    let mut ov = OverlayFs::open(vol).unwrap();
+
+    let long_utf16 = format!("{}\u{2019}s notes.pdf", "a".repeat(140));
+    assert!(matches!(
+        ov.create(ROOT_INO, &long_utf16),
+        Err(VfsError::NameTooLong)
+    ));
+    assert!(matches!(
+        ov.mkdir(ROOT_INO, &long_utf16),
+        Err(VfsError::NameTooLong)
+    ));
+    let ok_f = ov.create(ROOT_INO, "ok.txt").unwrap();
+    assert!(matches!(
+        ov.rename(ROOT_INO, "ok.txt", ROOT_INO, &long_utf16),
+        Err(VfsError::NameTooLong)
+    ));
+
+    // Draining freeze blocks mutations while allowing reads and sync_to_disc
+    ov.write(ok_f.ino, 0, b"hello").unwrap();
+    ov.set_draining(true);
+    assert!(matches!(ov.create(ROOT_INO, "blocked.txt"), Err(VfsError::ReadOnly)));
+    assert_eq!(ov.read(ok_f.ino, 0, 5).unwrap(), b"hello");
+    ov.sync_to_disc().unwrap();
+    ov.set_draining(false);
+
+    // 2. WORM CoW overwrite space check: modifying 1 byte of an existing large file when remaining
+    //    space is smaller than the file size MUST return NoSpace!
+    let tiny = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 420);
+    let mut vol = UdfVolume::format_blank(tiny, "WORM_SPACE").unwrap();
+    // Write a 200 KiB (~100 sectors) file; remaining space is now < 50 sectors (< 100 KiB)
+    vol.write_file("/big.bin", vec![0x55; 200 * 1024]).unwrap();
+    let mut ov_tiny = OverlayFs::open(vol).unwrap();
+    let big_ino = ov_tiny.resolve_path_ino("/big.bin").unwrap();
+    assert!(matches!(
+        ov_tiny.write(big_ino, 0, b"X"),
+        Err(VfsError::NoSpace)
+    ));
+
+    // 3. Dropping an OverlayFs with uncommitted dirty data preserves staging_dir on disk!
+    let dev3 = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 16_384);
+    let vol3 = UdfVolume::format_blank(dev3, "DIRTY_DROP").unwrap();
+    let staging_path;
+    {
+        let mut ov3 = OverlayFs::open(vol3).unwrap();
+        staging_path = ov3.staging_dir().to_path_buf();
+        let f = ov3.create(ROOT_INO, "unsaved.txt").unwrap();
+        ov3.write(f.ino, 0, b"important user data").unwrap();
+        // Dropped without sync!
+    }
+    assert!(
+        staging_path.exists(),
+        "staging_dir with uncommitted dirty files must be preserved on Drop!"
+    );
+    let _ = std::fs::remove_dir_all(&staging_path);
+}
+
+/// Deterministic zero-dependency xorshift64* PRNG for OverlayFs -> UDF property/fuzz testing.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn range(&mut self, upper: usize) -> usize {
+        if upper == 0 {
+            0
+        } else {
+            (self.next() as usize) % upper
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelNode {
+    Dir(BTreeMap<String, ModelNode>),
+    File(Vec<u8>),
+}
+
+fn read_cold_tree(vol: &mut UdfVolume<MockOpticalDevice>, path: &str) -> BTreeMap<String, ModelNode> {
+    let mut map = BTreeMap::new();
+    for e in vol.list_dir(path, false).unwrap() {
+        let child_path = if path == "/" {
+            format!("/{}", e.name)
+        } else {
+            format!("{}/{}", path, e.name)
+        };
+        if e.is_dir {
+            map.insert(e.name, ModelNode::Dir(read_cold_tree(vol, &child_path)));
+        } else {
+            let data = vol.read_file(&child_path).unwrap();
+            map.insert(e.name, ModelNode::File(data));
+        }
+    }
+    map
+}
+
+fn read_overlay_tree(ov: &mut OverlayFs<MockOpticalDevice>, dir_ino: u64) -> BTreeMap<String, ModelNode> {
+    let mut map = BTreeMap::new();
+    for (cino, name, attr) in ov.readdir(dir_ino).unwrap() {
+        if macudf_vfs::is_macos_junk_name(&name) {
+            continue;
+        }
+        match attr.kind {
+            VFileType::Directory => {
+                map.insert(name, ModelNode::Dir(read_overlay_tree(ov, cino)));
+            }
+            VFileType::RegularFile => {
+                let data = ov.read(cino, 0, attr.size as usize).unwrap();
+                map.insert(name, ModelNode::File(data));
+            }
+        }
+    }
+    map
+}
+
+fn collect_dirs_and_files(
+    ov: &OverlayFs<MockOpticalDevice>,
+    dir_ino: u64,
+    dirs: &mut Vec<u64>,
+    entries: &mut Vec<(u64, String, u64, VFileType)>,
+) {
+    dirs.push(dir_ino);
+    for (cino, name, attr) in ov.readdir(dir_ino).unwrap() {
+        if macudf_vfs::is_macos_junk_name(&name) {
+            continue;
+        }
+        entries.push((dir_ino, name, cino, attr.kind));
+        if attr.kind == VFileType::Directory {
+            collect_dirs_and_files(ov, cino, dirs, entries);
+        }
+    }
+}
+
+fn run_fuzz_session(media: MockMediaKind, seed: u64) {
+    let mut rng = Rng(seed);
+    let dev = MockOpticalDevice::new_memory(media, 65_536);
+    let vol = UdfVolume::format_blank(dev, "FUZZ_DISC").unwrap();
+    let mut ov = OverlayFs::open(vol).unwrap();
+
+    let names = [
+        "a", "b", "c", "d", "中文", "notes.txt", "data.bin", "dir_1", "dir_2", "f",
+    ];
+
+    // Run 6 sync rounds x 35 random POSIX mutations (including junk/trash interactions)
+    for round in 0..6 {
+        for step in 0..35 {
+            let mut dirs = Vec::new();
+            let mut entries = Vec::new();
+            collect_dirs_and_files(&ov, ROOT_INO, &mut dirs, &mut entries);
+
+            let op = rng.range(10);
+            match op {
+                0 | 1 => {
+                    // Create file + write payload (sometimes inline <= 1832B, sometimes multi-sector > 2048B)
+                    let p = dirs[rng.range(dirs.len())];
+                    let name = names[rng.range(names.len())];
+                    if let Ok(attr) = ov.create(p, name) {
+                        let len = if rng.range(4) == 0 {
+                            2048 + rng.range(4096)
+                        } else {
+                            rng.range(256)
+                        };
+                        let payload: Vec<u8> = (0..len)
+                            .map(|i| ((round * 31 + step * 7 + i) & 0xFF) as u8)
+                            .collect();
+                        let _ = ov.write(attr.ino, 0, &payload);
+                    }
+                }
+                2 => {
+                    // Mkdir
+                    let p = dirs[rng.range(dirs.len())];
+                    let name = names[rng.range(names.len())];
+                    let _ = ov.mkdir(p, name);
+                }
+                3 => {
+                    // Modify or truncate existing file
+                    let files: Vec<u64> = entries
+                        .iter()
+                        .filter(|e| e.3 == VFileType::RegularFile)
+                        .map(|e| e.2)
+                        .collect();
+                    if !files.is_empty() {
+                        let fino = files[rng.range(files.len())];
+                        if rng.range(2) == 0 {
+                            let new_sz = rng.range(128) as u64;
+                            let _ = ov.truncate(fino, new_sz);
+                        }
+                        let off = rng.range(64) as u64;
+                        let buf = vec![(rng.next() & 0xFF) as u8; rng.range(300)];
+                        let _ = ov.write(fino, off, &buf);
+                    }
+                }
+                4 | 5 => {
+                    // Rename (same dir, cross dir, overwrite file, overwrite empty dir, or swap!)
+                    if !entries.is_empty() {
+                        let (sp, ref sname, _, _) = entries[rng.range(entries.len())];
+                        let dp = dirs[rng.range(dirs.len())];
+                        let dname = names[rng.range(names.len())];
+                        let _ = ov.rename(sp, sname, dp, dname);
+                    }
+                }
+                6 => {
+                    // Unlink file
+                    let files: Vec<(u64, String)> = entries
+                        .iter()
+                        .filter(|e| e.3 == VFileType::RegularFile)
+                        .map(|e| (e.0, e.1.clone()))
+                        .collect();
+                    if !files.is_empty() {
+                        let (p, ref n) = files[rng.range(files.len())];
+                        let _ = ov.unlink(p, n);
+                    }
+                }
+                7 => {
+                    // Rmdir
+                    let subdirs: Vec<(u64, String)> = entries
+                        .iter()
+                        .filter(|e| e.3 == VFileType::Directory)
+                        .map(|e| (e.0, e.1.clone()))
+                        .collect();
+                    if !subdirs.is_empty() {
+                        let (p, ref n) = subdirs[rng.range(subdirs.len())];
+                        let _ = ov.rmdir(p, n);
+                    }
+                }
+                8 => {
+                    // Sprinkle macOS junk files (must never corrupt or leak into real tree!)
+                    let p = dirs[rng.range(dirs.len())];
+                    if let Ok(a) = ov.create(p, ".DS_Store") {
+                        let _ = ov.write(a.ino, 0, b"junk");
+                    }
+                    let _ = ov.create(p, "._appledouble");
+                }
+                _ => {
+                    // Move an entry into `.Trashes` (simulate Finder Move to Trash)
+                    if !entries.is_empty() {
+                        let trash_ino = match ov.resolve_path_ino("/.Trashes") {
+                            Ok(i) => i,
+                            Err(_) => ov.mkdir(ROOT_INO, ".Trashes").unwrap().ino,
+                        };
+                        let (sp, ref sname, _, _) = entries[rng.range(entries.len())];
+                        let dst_name = format!("t_{round}_{step}");
+                        let _ = ov.rename(sp, sname, trash_ino, &dst_name);
+                    }
+                }
+            }
+        }
+
+        // Snapshot expected live tree from OverlayFs, sync to disc, then cold-reopen and compare!
+        let expected = read_overlay_tree(&mut ov, ROOT_INO);
+        ov.sync_to_disc().unwrap_or_else(|e| {
+            panic!("sync_to_disc failed on seed={seed:#x} round={round}: {e}");
+        });
+        assert!(!ov.pending_summary().is_dirty());
+
+        // Cold reopen every round to verify on-disc UDF + VAT matches memory tree bit-for-bit!
+        let dev = ov.into_volume().into_device();
+        let mut cold = UdfVolume::open(dev).unwrap_or_else(|e| {
+            panic!("cold reopen failed on seed={seed:#x} round={round}: {e}");
+        });
+        let actual = read_cold_tree(&mut cold, "/");
+        assert_eq!(
+            actual, expected,
+            "On-disc UDF tree diverged from OverlayFs on seed={seed:#x} round={round}"
+        );
+
+        // Re-mount OverlayFs on the cold volume for the next round!
+        ov = OverlayFs::open(cold).unwrap();
+    }
+}
+
+#[test]
+fn fuzz_overlay_random_operations_cdr_and_dvdr() {
+    run_fuzz_session(MockMediaKind::CdR { linking_gap: true }, 0xC0FFEE_0001);
+    run_fuzz_session(MockMediaKind::CdR { linking_gap: true }, 0xC0FFEE_0002);
+    run_fuzz_session(MockMediaKind::DvdR { ecc_pad: true }, 0xD00D_0001);
+    run_fuzz_session(MockMediaKind::DvdR { ecc_pad: true }, 0xD00D_0002);
 }

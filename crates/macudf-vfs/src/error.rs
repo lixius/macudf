@@ -12,6 +12,7 @@ pub enum VfsError {
     IsADirectory,
     DirectoryNotEmpty,
     InvalidInput(String),
+    NameTooLong,
     PermissionDenied,
     ReadOnly,
     NoSpace,
@@ -32,12 +33,15 @@ impl VfsError {
             Self::InvalidInput(_) => 22,    // EINVAL
             Self::NoSpace => 28,            // ENOSPC
             Self::ReadOnly => 30,           // EROFS
+            Self::NameTooLong => 63,        // ENAMETOOLONG (macOS)
             Self::DirectoryNotEmpty => 66,  // ENOTEMPTY (macOS)
             Self::Udf(e) => match e {
                 UdfError::NotFound(_) => 2,
                 UdfError::AlreadyExists(_) => 17,
                 UdfError::NotADirectory(_) => 20,
                 UdfError::IsADirectory(_) => 21,
+                UdfError::NoSpace { .. } => 28,
+                UdfError::NameTooLong(_) => 63,
                 UdfError::DirectoryNotEmpty(_) => 66,
                 UdfError::ReadOnly(_) => 30,
                 UdfError::InvalidPath(_) => 22,
@@ -56,6 +60,7 @@ impl fmt::Display for VfsError {
             Self::IsADirectory => write!(f, "Is a directory"),
             Self::DirectoryNotEmpty => write!(f, "Directory not empty"),
             Self::InvalidInput(m) => write!(f, "Invalid input: {m}"),
+            Self::NameTooLong => write!(f, "File name too long for UDF 2.01 (max 255 CS0 bytes)"),
             Self::PermissionDenied => write!(f, "Permission denied"),
             Self::ReadOnly => write!(f, "Read-only file system"),
             Self::NoSpace => write!(f, "No space left on device"),
