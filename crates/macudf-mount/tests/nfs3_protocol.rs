@@ -199,3 +199,67 @@ fn hardened_nfs3_blocks_forged_fh_wrong_export_and_second_mnt() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn nfs3_rejects_oversized_multifragment_rpc_and_unknown_mount_proc() {
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::DvdR { ecc_pad: true }, 16_384);
+    let vol = UdfVolume::format_blank(dev, "NFS_LIMITS").unwrap();
+    let fs = Arc::new(Mutex::new(OverlayFs::open(vol).unwrap()));
+
+    let (port, stop, handle) = Nfs3MountHandle::start_server_only(Arc::clone(&fs)).unwrap();
+
+    // 1. Unknown MOUNTv3 procedure (proc 99) -> RPC accept_stat == PROC_UNAVAIL (3)
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut msg = Vec::new();
+        xdr_u32(&mut msg, 42); // xid
+        xdr_u32(&mut msg, 0); // CALL
+        xdr_u32(&mut msg, 2); // RPC v2
+        xdr_u32(&mut msg, 100_005); // PROG_MOUNT
+        xdr_u32(&mut msg, 3); // v3
+        xdr_u32(&mut msg, 99); // unknown proc
+        for _ in 0..4 {
+            xdr_u32(&mut msg, 0);
+        }
+        let hdr = 0x8000_0000u32 | (msg.len() as u32);
+        stream.write_all(&hdr.to_be_bytes()).unwrap();
+        stream.write_all(&msg).unwrap();
+        stream.flush().unwrap();
+
+        let mut rhdr = [0u8; 4];
+        stream.read_exact(&mut rhdr).unwrap();
+        let rlen = (u32::from_be_bytes(rhdr) & 0x7FFF_FFFF) as usize;
+        let mut reply = vec![0u8; rlen];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(u32::from_be_bytes(reply[0..4].try_into().unwrap()), 42);
+        assert_eq!(u32::from_be_bytes(reply[20..24].try_into().unwrap()), 3); // PROC_UNAVAIL
+    }
+
+    // 2. Cumulative multi-fragment RPC > 8 MiB (two 5 MiB fragments) -> server drops connection safely
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let frag_len = 5 * 1024 * 1024usize;
+        let frag_hdr = frag_len as u32; // last_frag = 0
+        let payload = vec![0u8; frag_len];
+        stream.write_all(&frag_hdr.to_be_bytes()).unwrap();
+        stream.write_all(&payload).unwrap();
+        // Second fragment pushes cumulative length to 10 MiB > 8 MiB
+        let last_hdr = 0x8000_0000u32 | (frag_len as u32);
+        let _ = stream.write_all(&last_hdr.to_be_bytes());
+        let _ = stream.flush();
+        let mut resp = [0u8; 4];
+        assert!(
+            stream.read_exact(&mut resp).is_err(),
+            "server must drop oversized multi-fragment RPC"
+        );
+    }
+
+    // 3. Server stays healthy for subsequent legitimate connections
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = rpc_call(&mut stream, 77, 100_003, 0, &[]);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

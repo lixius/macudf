@@ -46,6 +46,9 @@ typedef struct MacUdfFuseCallbacks {
     int (*truncate)(void *ctx, const char *path, int64_t new_size);
     int (*utimens)(void *ctx, const char *path, int64_t mtime_sec);
     int (*statfs)(void *ctx, MacUdfStatFs *out_sf);
+    /* Returns 1 if this writable open handle was tracked (non-ephemeral), 0 otherwise. */
+    int (*open_write)(void *ctx, const char *path);
+    void (*release_write)(void *ctx);
 } MacUdfFuseCallbacks;
 
 typedef struct MacFuse3Session MacFuse3Session;

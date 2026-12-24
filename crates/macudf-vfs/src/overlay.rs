@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use macudf_mmc::{OpticalDevice, SECTOR_SIZE};
 use macudf_udf::ecma167::UdfTimestamp;
@@ -20,6 +21,7 @@ pub const ROOT_INO: u64 = 1;
 const READ_CACHE_CHUNK_BYTES: usize = 64 * 1024;
 const READ_CACHE_MAX_CHUNKS: usize = 512; // 32 MiB hard memory cap
 const JOURNAL_FILENAME: &str = "pending_manifest.tsv";
+const JOURNAL_DEBOUNCE: Duration = Duration::from_millis(250);
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -203,16 +205,28 @@ pub struct PreparedSync<D: OpticalDevice> {
 
 impl<D: OpticalDevice> PreparedSync<D> {
     /// Execute the streaming optical burn with ZERO VFS locks held!
-    /// Always returns `CompletedSync<D>` carrying the `UdfVolume<D>` back to `OverlayFs::finish_sync`.
+    /// Always returns `CompletedSync<D>` carrying the `UdfVolume<D>` back to `OverlayFs::finish_sync`,
+    /// even if an unexpected panic occurs inside the burn path.
     pub fn execute(mut self) -> CompletedSync<D> {
-        let res = (|| -> Result<(TreeCommitOutcome, VolumeInfo)> {
+        let mut panicked = false;
+        let res = match catch_unwind(AssertUnwindSafe(|| {
             let outcome = self.volume.commit_tree(&self.plan)?;
             let vol_info = self.volume.info()?;
             Ok((outcome, vol_info))
-        })();
+        })) {
+            Ok(r) => r,
+            Err(_) => {
+                panicked = true;
+                Err(VfsError::InvalidInput(
+                    "Internal burn panic recovered; volume switched to read-only and staged files preserved"
+                        .into(),
+                ))
+            }
+        };
         CompletedSync {
             volume: self.volume,
             result: res,
+            panicked,
             snapshot: self.snapshot,
             inflight_files: self.inflight_files,
         }
@@ -223,6 +237,7 @@ impl<D: OpticalDevice> PreparedSync<D> {
 pub struct CompletedSync<D: OpticalDevice> {
     volume: UdfVolume<D>,
     result: Result<(TreeCommitOutcome, VolumeInfo)>,
+    panicked: bool,
     snapshot: SyncSnapshot,
     inflight_files: Vec<PathBuf>,
 }
@@ -312,12 +327,18 @@ fn unescape_tsv(s: &str) -> String {
 pub struct OverlayFs<D: OpticalDevice> {
     volume: Option<UdfVolume<D>>,
     vol_info: VolumeInfo,
+    volume_fingerprint: String,
     read_only: bool,
     draining: bool,
+    drain_write_rejected: bool,
+    open_write_handles: u32,
     sync_in_flight: bool,
     sync_gen: u64,
     staging_dir: PathBuf,
     persistent_staging: bool,
+    journal_dirty: bool,
+    journal_mismatch: bool,
+    last_journal_flush: Option<Instant>,
     recovered_pending_count: usize,
     next_ino: u64,
     next_stage_file_seq: u64,
@@ -338,8 +359,13 @@ impl<D: OpticalDevice> Drop for OverlayFs<D> {
                 "[macudf-vfs] WARNING: preserving uncommitted staging directory at {}",
                 self.staging_dir.display()
             );
-        } else {
+        } else if !self.journal_mismatch {
             let _ = fs::remove_dir_all(&self.staging_dir);
+        } else {
+            eprintln!(
+                "[macudf-vfs] WARNING: preserving mismatched staging directory at {}",
+                self.staging_dir.display()
+            );
         }
     }
 }
@@ -371,7 +397,11 @@ impl<D: OpticalDevice> OverlayFs<D> {
         persistent_staging: bool,
     ) -> Result<Self> {
         let vol_info = volume.info()?;
-        let read_only = vol_info.closed || !vol_info.is_vat || vol_info.udf_revision < 0x0200;
+        let volume_fingerprint = volume.volume_fingerprint();
+        let read_only = vol_info.closed
+            || !vol_info.is_vat
+            || vol_info.udf_revision < 0x0200
+            || vol_info.recovered_from_interrupted_burn;
 
         let root_v_lbn = volume.root_virtual_lbn();
         let root_unique_id = volume.root_unique_id().unwrap_or(0);
@@ -382,12 +412,18 @@ impl<D: OpticalDevice> OverlayFs<D> {
         let mut fs_obj = Self {
             volume: Some(volume),
             vol_info,
+            volume_fingerprint,
             read_only,
             draining: false,
+            drain_write_rejected: false,
+            open_write_handles: 0,
             sync_in_flight: false,
             sync_gen: 0,
             staging_dir,
             persistent_staging,
+            journal_dirty: false,
+            journal_mismatch: false,
+            last_journal_flush: None,
             recovered_pending_count: 0,
             next_ino: ROOT_INO + 1,
             next_stage_file_seq: 1,
@@ -447,19 +483,58 @@ impl<D: OpticalDevice> OverlayFs<D> {
         self.recovered_pending_count
     }
 
+    pub fn journal_mismatch(&self) -> bool {
+        self.journal_mismatch
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
 
     pub fn set_draining(&mut self, draining: bool) {
         self.draining = draining;
-        if draining && self.persistent_staging {
-            let _ = self.persist_journal();
+        if draining {
+            self.drain_write_rejected = false;
+            if self.persistent_staging && self.journal_dirty {
+                let _ = self.persist_journal();
+            }
         }
     }
 
     pub fn is_draining(&self) -> bool {
         self.draining
+    }
+
+    pub fn take_drain_write_rejected(&mut self) -> bool {
+        std::mem::replace(&mut self.drain_write_rejected, false)
+    }
+
+    pub fn inc_open_write_handles(&mut self) {
+        self.open_write_handles = self.open_write_handles.saturating_add(1);
+    }
+
+    pub fn dec_open_write_handles(&mut self) {
+        self.open_write_handles = self.open_write_handles.saturating_sub(1);
+    }
+
+    pub fn open_write_handles(&self) -> u32 {
+        self.open_write_handles
+    }
+
+    /// True if a client currently holds an open writable handle (FUSE3) or wrote non-ephemeral
+    /// data within `quiet_window` (covers stateless NFSv3 as well as FUSE3).
+    pub fn is_actively_writing(&self, quiet_window: Duration) -> bool {
+        self.open_write_handles > 0
+            || self
+                .last_write_at
+                .is_some_and(|t| t.elapsed() < quiet_window)
+    }
+
+    /// Flush debounced persistent staging journal if any metadata changes are pending.
+    pub fn flush_journal_if_dirty(&mut self) {
+        if self.persistent_staging && self.journal_dirty {
+            let _ = self.persist_journal();
+        }
     }
 
     pub fn is_sync_in_flight(&self) -> bool {
@@ -475,6 +550,17 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
     fn mutations_disallowed(&self) -> bool {
         self.read_only || self.draining
+    }
+
+    fn check_writable(&mut self) -> Result<()> {
+        if self.draining {
+            self.drain_write_rejected = true;
+            return Err(VfsError::ReadOnly);
+        }
+        if self.read_only {
+            return Err(VfsError::ReadOnly);
+        }
+        Ok(())
     }
 
     fn is_effectively_ephemeral(&self, ino: u64) -> bool {
@@ -593,96 +679,118 @@ impl<D: OpticalDevice> OverlayFs<D> {
         Ok(())
     }
 
-    /// Persist a lightweight atomic TSV manifest of pending uncommitted changes into `staging_dir`
-    /// so a crash or `SIGKILL` can recover user staged files on next mount of the same disc.
-    fn persist_journal(&self) -> Result<()> {
+    fn collect_snapshot_nodes(&self, dir_ino: u64, out: &mut Vec<u64>) {
+        let Some(node) = self.nodes.get(&dir_ino) else {
+            return;
+        };
+        if node.ephemeral_root {
+            return;
+        }
+        if dir_ino != ROOT_INO {
+            out.push(dir_ino);
+        }
+        if node.kind == VFileType::Directory {
+            for &child_ino in node.children.values() {
+                self.collect_snapshot_nodes(child_ino, out);
+            }
+        }
+    }
+
+    /// Persist an atomic live-tree snapshot (`v2`) keyed by `origin_v_lbn` and bound to the
+    /// current disc fingerprint + VAT ICB LBA so recovery is exact across delete-recreate,
+    /// swap renames, and directory replacements without ever replaying stale operations onto
+    /// a disc whose VAT advanced externally.
+    fn persist_journal(&mut self) -> Result<()> {
         let journal_path = self.staging_dir.join(JOURNAL_FILENAME);
-        let summary = self.pending_summary();
-        if !summary.is_dirty() {
+        if !self.pending_summary().is_dirty() {
             let _ = fs::remove_file(&journal_path);
+            self.journal_dirty = false;
+            self.last_journal_flush = Some(Instant::now());
             return Ok(());
         }
 
+        let vat_str = self
+            .vol_info
+            .vat_icb_lba
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".into());
         let mut lines = String::new();
-        lines.push_str("# MacUDF staging journal v1\n");
+        lines.push_str(&format!(
+            "H\tv2\t{}\t{}\t{}\n",
+            escape_tsv(&self.volume_fingerprint),
+            vat_str,
+            self.vol_info.next_writable_address
+        ));
 
-        // 1. Record deleted paths (deepest first for clean replay)
-        let mut deleted = summary.deleted_paths;
-        deleted.sort_by(|a, b| {
-            b.matches('/')
-                .count()
-                .cmp(&a.matches('/').count())
-                .then_with(|| b.cmp(a))
-        });
-        for dp in deleted {
-            lines.push_str(&format!("X\t{}\n", escape_tsv(&dp)));
-        }
-
-        // 2. Record created directories (shallowest first)
-        let mut created_dirs = summary.created_dirs;
-        created_dirs.sort_by_key(|p| (p.matches('/').count(), p.clone()));
-        for d in created_dirs {
-            lines.push_str(&format!("D\t{}\n", escape_tsv(&d)));
-        }
-
-        // 3. Record renamed committed entries (so moved-but-unmodified files recover too)
-        for (from, to) in summary.renamed_paths {
-            lines.push_str(&format!("R\t{}\t{}\n", escape_tsv(&from), escape_tsv(&to)));
-        }
-
-        // 4. Record all dirty staged files with their staging filename and mtime
-        let mut file_records: Vec<(String, String, i64)> = Vec::new();
-        self.visit_live_nodes(ROOT_INO, &mut |n| {
-            if n.ino == ROOT_INO || n.kind != VFileType::RegularFile {
-                return;
-            }
-            if n.origin_v_lbn.is_none() || n.content_dirty {
-                if let (Some(path), Some(FileBacking::StagedFile(sp))) =
-                    (self.full_path(n.ino), n.backing.as_ref())
+        let mut live_inos = Vec::new();
+        self.collect_snapshot_nodes(ROOT_INO, &mut live_inos);
+        for ino in live_inos {
+            let Some(n) = self.nodes.get(&ino) else {
+                continue;
+            };
+            let kind_ch = match n.kind {
+                VFileType::Directory => "D",
+                VFileType::RegularFile => "F",
+            };
+            let origin_str = n
+                .origin_v_lbn
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into());
+            let staged_str = match (n.kind, n.backing.as_ref()) {
+                (VFileType::RegularFile, Some(FileBacking::StagedFile(sp)))
+                    if n.origin_v_lbn.is_none() || n.content_dirty =>
                 {
-                    if let Some(fname) = sp.file_name().and_then(|f| f.to_str()) {
-                        file_records.push((path, fname.to_string(), n.mtime_sec));
-                    }
+                    sp.file_name()
+                        .and_then(|f| f.to_str())
+                        .map(escape_tsv)
+                        .unwrap_or_else(|| "-".into())
                 }
-            }
-        });
-        file_records.sort_by(|a, b| a.0.cmp(&b.0));
-        for (path, fname, mtime) in file_records {
+                _ => "-".into(),
+            };
             lines.push_str(&format!(
-                "F\t{}\t{}\t{}\n",
-                escape_tsv(&path),
-                escape_tsv(&fname),
-                mtime
+                "N\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                n.ino,
+                n.parent,
+                kind_ch,
+                origin_str,
+                n.mtime_sec,
+                escape_tsv(&n.name),
+                staged_str
             ));
         }
 
         let tmp_path = self.staging_dir.join("pending_manifest.tmp");
         fs::write(&tmp_path, lines.as_bytes())?;
         fs::rename(&tmp_path, &journal_path)?;
+        self.journal_dirty = false;
+        self.last_journal_flush = Some(Instant::now());
         Ok(())
     }
 
-    fn maybe_persist_journal(&self) {
-        if self.persistent_staging {
+    fn mark_journal_dirty(&mut self) {
+        if !self.persistent_staging {
+            return;
+        }
+        self.journal_dirty = true;
+        let should_flush = self
+            .last_journal_flush
+            .map_or(true, |t| t.elapsed() >= JOURNAL_DEBOUNCE);
+        if should_flush {
             let _ = self.persist_journal();
         }
     }
 
-    fn ensure_dir_chain_for_recovery(&mut self, dir_path: &str) -> Option<u64> {
-        let mut cur = ROOT_INO;
-        for seg in dir_path.split('/').filter(|s| !s.is_empty()) {
-            let next = self.nodes.get(&cur)?.children.get(seg).copied();
-            if let Some(ino) = next {
-                if self.nodes.get(&ino)?.kind != VFileType::Directory {
-                    return None;
-                }
-                cur = ino;
-            } else {
-                let attr = self.mkdir(cur, seg).ok()?;
-                cur = attr.ino;
-            }
-        }
-        Some(cur)
+    fn archive_mismatched_journal(&mut self, reason: &str) {
+        let journal_path = self.staging_dir.join(JOURNAL_FILENAME);
+        let backup = self
+            .staging_dir
+            .join(format!("pending_manifest.mismatch.{}.tsv", now_unix_secs()));
+        let _ = fs::rename(&journal_path, &backup);
+        self.journal_mismatch = true;
+        eprintln!(
+            "[macudf-vfs] WARNING: staging journal skipped ({reason}); original preserved at {}",
+            backup.display()
+        );
     }
 
     fn recover_from_journal(&mut self) {
@@ -690,146 +798,274 @@ impl<D: OpticalDevice> OverlayFs<D> {
         let Ok(content) = fs::read_to_string(&journal_path) else {
             return;
         };
-        let mut recovered = 0usize;
 
-        // Avoid rewriting journal while replaying it
-        self.persistent_staging = false;
+        let mut lines_iter = content.lines().filter(|l| !l.trim().is_empty());
+        let Some(header_line) = lines_iter.next() else {
+            return;
+        };
+        let hdr: Vec<&str> = header_line.split('\t').collect();
+        if hdr.len() < 5 || hdr[0] != "H" || hdr[1] != "v2" {
+            self.archive_mismatched_journal("unsupported or legacy journal header");
+            return;
+        }
 
-        let mut dirs_to_create: Vec<String> = Vec::new();
-        let mut renames_to_apply: Vec<(String, String)> = Vec::new();
-        let mut files_to_recover: Vec<(String, String, i64)> = Vec::new();
-        let mut deletes_to_apply: Vec<String> = Vec::new();
+        let hdr_fp = unescape_tsv(hdr[2]);
+        let hdr_vat: Option<u32> = if hdr[3] == "-" {
+            None
+        } else {
+            match hdr[3].parse::<u32>() {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    self.archive_mismatched_journal("invalid VAT LBA in journal header");
+                    return;
+                }
+            }
+        };
+        let hdr_nwa: u32 = match hdr[4].parse::<u32>() {
+            Ok(v) => v,
+            Err(_) => {
+                self.archive_mismatched_journal("invalid NWA in journal header");
+                return;
+            }
+        };
 
-        for line in content.lines() {
-            if line.is_empty() || line.starts_with('#') {
+        if hdr_fp != self.volume_fingerprint {
+            self.archive_mismatched_journal("volume fingerprint mismatch");
+            return;
+        }
+        let vat_matches = match self.vol_info.vat_icb_lba {
+            Some(cur_vat) => hdr_vat == Some(cur_vat),
+            None => hdr_vat.is_none() && hdr_nwa == self.vol_info.next_writable_address,
+        };
+        if !vat_matches {
+            self.archive_mismatched_journal("disc VAT advanced since journal was written");
+            return;
+        }
+
+        // Index freshly loaded on-disc committed nodes by origin_v_lbn before replacing live tree.
+        let mut disc_by_v_lbn: HashMap<u32, (VFileType, u64, u64, String)> = HashMap::new();
+        for n in self.nodes.values() {
+            if n.ino == ROOT_INO || n.ephemeral_root {
                 continue;
             }
+            if let (Some(v), Some(path)) = (n.origin_v_lbn, n.origin_disc_path.as_ref()) {
+                disc_by_v_lbn.insert(
+                    v,
+                    (n.kind, n.origin_unique_id.unwrap_or(0), n.size, path.clone()),
+                );
+            }
+        }
+
+        struct SnapNode {
+            snap_ino: u64,
+            snap_parent: u64,
+            kind: VFileType,
+            origin_v_lbn: Option<u32>,
+            mtime_sec: i64,
+            name: String,
+            staged_fname: Option<String>,
+        }
+
+        let mut snap_nodes: Vec<SnapNode> = Vec::new();
+        for line in lines_iter {
             let parts: Vec<&str> = line.split('\t').collect();
-            match parts.first().copied() {
-                Some("D") if parts.len() >= 2 => {
-                    dirs_to_create.push(unescape_tsv(parts[1]));
-                }
-                Some("R") if parts.len() >= 3 => {
-                    renames_to_apply.push((unescape_tsv(parts[1]), unescape_tsv(parts[2])));
-                }
-                Some("F") if parts.len() >= 4 => {
-                    let mtime = parts[3].parse::<i64>().unwrap_or_else(|_| now_unix_secs());
-                    files_to_recover.push((unescape_tsv(parts[1]), unescape_tsv(parts[2]), mtime));
-                }
-                Some("X") if parts.len() >= 2 => {
-                    deletes_to_apply.push(unescape_tsv(parts[1]));
-                }
-                _ => {}
+            if parts.len() < 8 || parts[0] != "N" {
+                continue;
             }
+            let Ok(snap_ino) = parts[1].parse::<u64>() else {
+                continue;
+            };
+            let Ok(snap_parent) = parts[2].parse::<u64>() else {
+                continue;
+            };
+            let kind = match parts[3] {
+                "D" => VFileType::Directory,
+                "F" => VFileType::RegularFile,
+                _ => continue,
+            };
+            let origin_v_lbn = if parts[4] == "-" {
+                None
+            } else {
+                match parts[4].parse::<u32>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        self.archive_mismatched_journal("invalid origin_v_lbn in journal");
+                        return;
+                    }
+                }
+            };
+            let mtime_sec = parts[5].parse::<i64>().unwrap_or_else(|_| now_unix_secs());
+            let name = unescape_tsv(parts[6]);
+            if validate_non_ephemeral_name(&name).is_err() {
+                continue;
+            }
+            let staged_fname = if parts[7] == "-" {
+                None
+            } else {
+                let f = unescape_tsv(parts[7]);
+                if f.is_empty() || f.contains('/') || f.contains('\\') || f == "." || f == ".." {
+                    continue;
+                }
+                Some(f)
+            };
+
+            if let Some(v) = origin_v_lbn {
+                match disc_by_v_lbn.get(&v) {
+                    Some((disc_kind, _, _, _)) if *disc_kind == kind => {}
+                    _ => {
+                        self.archive_mismatched_journal("journal references unknown on-disc vLBN");
+                        return;
+                    }
+                }
+            }
+
+            snap_nodes.push(SnapNode {
+                snap_ino,
+                snap_parent,
+                kind,
+                origin_v_lbn,
+                mtime_sec,
+                name,
+                staged_fname,
+            });
         }
 
-        // Order: create new dirs -> apply renames -> restore staged files -> apply deletes
-        for d in dirs_to_create {
-            if self.resolve_path_ino(&d).is_err() && self.ensure_dir_chain_for_recovery(&d).is_some() {
-                recovered += 1;
-            }
+        // Rebuild live tree cleanly from snapshot while preserving self.committed_nodes/committed_dirs!
+        self.nodes.retain(|&k, _| k == ROOT_INO);
+        if let Some(root) = self.nodes.get_mut(&ROOT_INO) {
+            root.children.clear();
         }
-        for (from, to) in renames_to_apply {
-            if let Ok((sp, sn)) = self.resolve_parent_and_name(&from) {
-                if let Some((parent_str, dn)) = to.rsplit_once('/') {
-                    if let Some(dp) = self.ensure_dir_chain_for_recovery(parent_str) {
-                        if self.rename(sp, &sn, dp, dn).is_ok() {
-                            recovered += 1;
-                        }
-                    }
-                }
-            }
-        }
-        for (path, fname, mtime) in files_to_recover {
-            let staged_path = self.staging_dir.join(&fname);
-            let Ok(meta) = fs::metadata(&staged_path) else {
+        self.inject_ephemeral_file(ROOT_INO, ".metadata_never_index", Vec::new());
+
+        let mut ino_map: HashMap<u64, u64> = HashMap::new();
+        ino_map.insert(ROOT_INO, ROOT_INO);
+        let mut used_v_lbns: HashSet<u32> = HashSet::new();
+
+        for sn in snap_nodes {
+            let Some(&parent_ino) = ino_map.get(&sn.snap_parent) else {
                 continue;
             };
-            let file_size = meta.len();
-            let Some((parent_str, name)) = path.rsplit_once('/') else {
-                continue;
-            };
-            if validate_non_ephemeral_name(name).is_err() {
+            let parent_ok = self.nodes.get(&parent_ino).is_some_and(|p| {
+                p.kind == VFileType::Directory && !p.children.contains_key(&sn.name)
+            });
+            if !parent_ok {
                 continue;
             }
-            let Some(parent_ino) = self.ensure_dir_chain_for_recovery(parent_str) else {
-                continue;
-            };
-            let existing = self
-                .nodes
-                .get(&parent_ino)
-                .and_then(|p| p.children.get(name).copied());
-            match existing {
-                Some(ino) => {
-                    if let Some(n) = self.nodes.get_mut(&ino) {
-                        if n.kind == VFileType::RegularFile {
-                            n.backing = Some(FileBacking::StagedFile(staged_path));
-                            n.size = file_size;
-                            n.mtime_sec = mtime;
-                            n.content_dirty = true;
-                            n.content_version = n.content_version.saturating_add(1);
-                            recovered += 1;
-                        }
-                    }
-                }
-                None => {
-                    let ino = self.alloc_ino();
-                    let node = VNode {
-                        ino,
-                        parent: parent_ino,
-                        name: name.to_string(),
-                        kind: VFileType::RegularFile,
-                        size: file_size,
-                        mtime_sec: mtime,
-                        origin_v_lbn: None,
-                        origin_unique_id: None,
-                        origin_disc_path: None,
-                        ephemeral_root: false,
-                        content_dirty: true,
-                        content_version: 1,
-                        frozen_for_sync: false,
-                        children: BTreeMap::new(),
-                        backing: Some(FileBacking::StagedFile(staged_path)),
-                    };
-                    self.nodes.insert(ino, node);
-                    if let Some(p) = self.nodes.get_mut(&parent_ino) {
-                        p.children.insert(name.to_string(), ino);
-                    }
-                    recovered += 1;
-                }
-            }
-        }
-        for del in deletes_to_apply {
-            if let Ok((p, name)) = self.resolve_parent_and_name(&del) {
-                let is_dir = self
-                    .nodes
-                    .get(&p)
-                    .and_then(|pn| pn.children.get(&name))
-                    .and_then(|c| self.nodes.get(c))
-                    .is_some_and(|n| n.kind == VFileType::Directory);
-                let ok = if is_dir {
-                    self.rmdir(p, &name).is_ok()
+
+            let disc_info = sn.origin_v_lbn.and_then(|v| {
+                if used_v_lbns.insert(v) {
+                    disc_by_v_lbn.get(&v).map(|d| (v, d.1, d.2, d.3.clone()))
                 } else {
-                    self.unlink(p, &name).is_ok()
+                    None
+                }
+            });
+
+            let (origin_v_lbn, origin_unique_id, origin_disc_path, size, content_dirty, content_version, backing) =
+                match sn.kind {
+                    VFileType::Directory => match disc_info {
+                        Some((v, uid, _, disc_path)) => (
+                            Some(v),
+                            Some(uid),
+                            Some(disc_path),
+                            0,
+                            false,
+                            0,
+                            None,
+                        ),
+                        None => (None, None, None, 0, false, 0, None),
+                    },
+                    VFileType::RegularFile => {
+                        let staged_meta = sn.staged_fname.as_ref().and_then(|fname| {
+                            let sp = self.staging_dir.join(fname);
+                            fs::metadata(&sp).ok().map(|m| (sp, m.len()))
+                        });
+                        match (staged_meta, disc_info) {
+                            (Some((sp, len)), Some((v, uid, _, disc_path))) => (
+                                Some(v),
+                                Some(uid),
+                                Some(disc_path),
+                                len,
+                                true,
+                                1,
+                                Some(FileBacking::StagedFile(sp)),
+                            ),
+                            (Some((sp, len)), None) => (
+                                None,
+                                None,
+                                None,
+                                len,
+                                true,
+                                1,
+                                Some(FileBacking::StagedFile(sp)),
+                            ),
+                            (None, Some((v, uid, disc_size, disc_path))) => (
+                                Some(v),
+                                Some(uid),
+                                Some(disc_path),
+                                disc_size,
+                                false,
+                                0,
+                                Some(FileBacking::OnDisc),
+                            ),
+                            (None, None) => continue,
+                        }
+                    }
                 };
-                if ok {
-                    recovered += 1;
+
+            let ino = self.alloc_ino();
+            let node = VNode {
+                ino,
+                parent: parent_ino,
+                name: sn.name.clone(),
+                kind: sn.kind,
+                size,
+                mtime_sec: sn.mtime_sec,
+                origin_v_lbn,
+                origin_unique_id,
+                origin_disc_path,
+                ephemeral_root: false,
+                content_dirty,
+                content_version,
+                frozen_for_sync: false,
+                children: BTreeMap::new(),
+                backing,
+            };
+            self.nodes.insert(ino, node);
+            if let Some(p) = self.nodes.get_mut(&parent_ino) {
+                p.children.insert(sn.name, ino);
+            }
+            ino_map.insert(sn.snap_ino, ino);
+        }
+
+        // Advance stage file sequence beyond all existing stage files to prevent filename collisions
+        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
+            let mut max_seq: u64 = 0;
+            let mut count: u64 = 0;
+            for entry in rd.flatten() {
+                count += 1;
+                if let Some(fname) = entry.file_name().to_str() {
+                    if let Some(stem) = fname.strip_suffix(".bin") {
+                        if let Some((_, tail)) = stem.rsplit_once('_') {
+                            if let Ok(seq) = tail.parse::<u64>() {
+                                max_seq = max_seq.max(seq);
+                            }
+                        }
+                    }
                 }
             }
+            self.next_stage_file_seq = self
+                .next_stage_file_seq
+                .max(max_seq.saturating_add(100))
+                .max(count.saturating_add(100));
         }
 
-        // Advance stage file sequence beyond existing files in staging_dir to avoid filename collisions
-        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
-            let count = rd.count() as u64;
-            self.next_stage_file_seq = self.next_stage_file_seq.max(count + 100);
-        }
-
-        self.persistent_staging = true;
-        self.recovered_pending_count = recovered;
-        if recovered > 0 {
-            self.last_write_at = Some(Instant::now());
-            let _ = self.persist_journal();
-        }
+        let pending_count = self.pending_summary().change_count();
+        self.recovered_pending_count = pending_count;
+        // Leave last_write_at = None so auto-sync will NOT silently burn recovered changes
+        // before the user reviews/confirms or makes a new write / explicitly ejects!
+        self.last_write_at = None;
+        self.journal_dirty = false;
+        self.last_journal_flush = Some(Instant::now());
     }
 
     fn visit_live_nodes(&self, dir_ino: u64, f: &mut impl FnMut(&VNode)) {
@@ -1108,9 +1344,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 _ => return Ok(None),
             }
         }
-        if self.mutations_disallowed() {
-            return Err(VfsError::ReadOnly);
-        }
+        self.check_writable()?;
         match backing {
             Some(FileBacking::StagedFile(p)) => {
                 if frozen {
@@ -1121,7 +1355,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
                         n.backing = Some(FileBacking::StagedFile(new_path.clone()));
                         n.frozen_for_sync = false;
                     }
-                    self.maybe_persist_journal();
+                    self.mark_journal_dirty();
                     Ok(Some(new_path))
                 } else {
                     Ok(Some(p))
@@ -1149,7 +1383,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
                     node.content_dirty = true;
                     node.frozen_for_sync = false;
                 }
-                self.maybe_persist_journal();
+                self.mark_journal_dirty();
                 Ok(Some(stage_path))
             }
             Some(FileBacking::EphemeralRam(_)) => Ok(None),
@@ -1274,7 +1508,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
             if !ephemeral {
                 self.last_write_at = Some(Instant::now());
-                self.maybe_persist_journal();
+                self.mark_journal_dirty();
             }
             self.getattr(ino)
         } else {
@@ -1318,9 +1552,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         let own_junk = is_macos_junk_name(name);
         let ephemeral = parent_ephemeral || own_junk;
         if !ephemeral {
-            if self.mutations_disallowed() {
-                return Err(VfsError::ReadOnly);
-            }
+            self.check_writable()?;
             validate_non_ephemeral_name(name)?;
             if (SECTOR_SIZE as u64) > self.estimated_free_bytes() {
                 return Err(VfsError::NoSpace);
@@ -1362,7 +1594,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
-            self.maybe_persist_journal();
+            self.mark_journal_dirty();
         }
         Ok(attr)
     }
@@ -1385,9 +1617,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         let own_junk = is_macos_junk_name(name);
         let ephemeral = parent_ephemeral || own_junk;
         if !ephemeral {
-            if self.mutations_disallowed() {
-                return Err(VfsError::ReadOnly);
-            }
+            self.check_writable()?;
             validate_non_ephemeral_name(name)?;
             if (SECTOR_SIZE as u64) > self.estimated_free_bytes() {
                 return Err(VfsError::NoSpace);
@@ -1421,7 +1651,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
-            self.maybe_persist_journal();
+            self.mark_journal_dirty();
         }
         Ok(attr)
     }
@@ -1441,8 +1671,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 return Err(VfsError::IsADirectory);
             }
         }
-        if !ephemeral && self.mutations_disallowed() {
-            return Err(VfsError::ReadOnly);
+        if !ephemeral {
+            self.check_writable()?;
         }
 
         if let Some(p) = self.nodes.get_mut(&parent_ino) {
@@ -1454,7 +1684,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
-            self.maybe_persist_journal();
+            self.mark_journal_dirty();
         }
         Ok(())
     }
@@ -1485,8 +1715,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
             child.children.values().copied().collect()
         };
-        if !ephemeral && self.mutations_disallowed() {
-            return Err(VfsError::ReadOnly);
+        if !ephemeral {
+            self.check_writable()?;
         }
 
         if let Some(p) = self.nodes.get_mut(&parent_ino) {
@@ -1501,7 +1731,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
-            self.maybe_persist_journal();
+            self.mark_journal_dirty();
         }
         Ok(())
     }
@@ -1572,6 +1802,11 @@ impl<D: OpticalDevice> OverlayFs<D> {
                     n.content_dirty = true;
                     n.content_version = n.content_version.saturating_add(1);
                 }
+            } else if let Some(n) = self.nodes.get_mut(&ino) {
+                if matches!(n.backing, Some(FileBacking::StagedFile(_))) {
+                    n.content_dirty = true;
+                    n.content_version = n.content_version.saturating_add(1);
+                }
             }
         } else {
             for c in children {
@@ -1611,8 +1846,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
         let dst_own_junk = is_macos_junk_name(dst_name);
         let dst_ephem = dst_parent_ephem || dst_own_junk;
-        if (!src_ephem || !dst_ephem) && self.mutations_disallowed() {
-            return Err(VfsError::ReadOnly);
+        if !src_ephem || !dst_ephem {
+            self.check_writable()?;
         }
         if !dst_ephem {
             validate_non_ephemeral_name(dst_name)?;
@@ -1672,7 +1907,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
         if !src_ephem || !dst_ephem {
             self.last_write_at = Some(Instant::now());
-            self.maybe_persist_journal();
+            self.mark_journal_dirty();
         }
         Ok(())
     }
@@ -2022,10 +2257,20 @@ impl<D: OpticalDevice> OverlayFs<D> {
             n.frozen_for_sync = false;
         }
 
+        if completed.panicked {
+            self.read_only = true;
+            if self.persistent_staging {
+                let _ = self.persist_journal();
+            }
+            return Err(completed.result.unwrap_err());
+        }
+
         let (outcome, new_vol_info) = match completed.result {
             Ok(v) => v,
             Err(e) => {
-                self.maybe_persist_journal();
+                if self.persistent_staging {
+                    let _ = self.persist_journal();
+                }
                 return Err(e);
             }
         };
@@ -2121,11 +2366,16 @@ impl<D: OpticalDevice> OverlayFs<D> {
         self.committed_dirs = new_committed_dirs;
 
         if self.pending_summary().is_dirty() {
-            // Concurrent Finder mutations arrived during the burn -> schedule next auto-sync!
+            // Concurrent Finder mutations arrived during the burn -> schedule next auto-sync
+            // and immediately persist journal bound to the new VAT LBA!
             self.last_write_at = Some(Instant::now());
-            self.maybe_persist_journal();
+            if self.persistent_staging {
+                let _ = self.persist_journal();
+            }
         } else {
             self.last_write_at = None;
+            self.journal_dirty = false;
+            self.last_journal_flush = Some(Instant::now());
             let _ = fs::remove_file(self.staging_dir.join(JOURNAL_FILENAME));
         }
 

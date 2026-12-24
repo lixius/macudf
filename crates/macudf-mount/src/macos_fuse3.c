@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +32,28 @@
 #define FUSE_DARWIN_ENABLE_EXTENSIONS 0
 
 struct fuse;
-struct fuse_file_info;
+
+struct fuse_file_info {
+    int32_t flags;
+    uint32_t writepage : 1;
+    uint32_t direct_io : 1;
+    uint32_t keep_cache : 1;
+    uint32_t flush : 1;
+    uint32_t nonseekable : 1;
+    uint32_t flock_release : 1;
+    uint32_t cache_readdir : 1;
+    uint32_t noflush : 1;
+    uint32_t parallel_direct_writes : 1;
+    uint32_t padding : 23;
+    uint32_t padding2 : 32;
+    uint32_t padding3 : 32;
+    uint64_t fh;
+    uint64_t lock_owner;
+    uint32_t poll_events;
+    int32_t backing_id;
+    uint64_t compat_flags;
+    uint64_t reserved[2];
+};
 
 enum fuse_readdir_flags { FUSE_READDIR_DEFAULTS = 0 };
 enum fuse_fill_dir_flags { FUSE_FILL_DIR_DEFAULTS = 0 };
@@ -111,6 +133,9 @@ _Static_assert(sizeof(struct fuse_args) == 24, "fuse_args ABI mismatch");
 _Static_assert(sizeof(struct libfuse_version) == 16, "libfuse_version ABI mismatch");
 _Static_assert(sizeof(struct fuse_context) == 40, "fuse_context ABI mismatch");
 _Static_assert(offsetof(struct fuse_context, private_data) == 24, "fuse_context.private_data ABI mismatch");
+_Static_assert(sizeof(struct fuse_file_info) == 64, "fuse_file_info ABI mismatch");
+_Static_assert(offsetof(struct fuse_file_info, flags) == 0, "fuse_file_info.flags ABI mismatch");
+_Static_assert(offsetof(struct fuse_file_info, fh) == 16, "fuse_file_info.fh ABI mismatch");
 _Static_assert(sizeof(struct fuse_operations) == 376, "fuse_operations ABI mismatch");
 _Static_assert(offsetof(struct fuse_operations, getattr) == 0 * sizeof(void *), "getattr slot mismatch");
 _Static_assert(offsetof(struct fuse_operations, mkdir) == 4 * sizeof(void *), "mkdir slot mismatch");
@@ -213,11 +238,20 @@ static int op_readdir(
 }
 
 static int op_open(const char *path, struct fuse_file_info *fi) {
-    (void)fi;
     MacUdfFuseCallbacks *cb = get_cb();
     if (!cb || !cb->getattr) return -EIO;
     MacUdfStat ms;
-    return cb->getattr(cb->ctx, path, &ms);
+    int rc = cb->getattr(cb->ctx, path, &ms);
+    if (rc != 0) return rc;
+    if (fi) {
+        fi->fh = 0;
+        if ((fi->flags & O_ACCMODE) != O_RDONLY && cb->open_write) {
+            if (cb->open_write(cb->ctx, path) > 0) {
+                fi->fh = 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static int op_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
@@ -235,10 +269,17 @@ static int op_write(const char *path, const char *buf, size_t size, off_t offset
 }
 
 static int op_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
-    (void)fi;
     MacUdfFuseCallbacks *cb = get_cb();
     if (!cb || !cb->create) return -EIO;
-    return cb->create(cb->ctx, path, (uint32_t)mode);
+    int rc = cb->create(cb->ctx, path, (uint32_t)mode);
+    if (rc != 0) return rc;
+    if (fi) {
+        fi->fh = 0;
+        if (cb->open_write && cb->open_write(cb->ctx, path) > 0) {
+            fi->fh = 1;
+        }
+    }
+    return 0;
 }
 
 static int op_mkdir(const char *path, mode_t mode) {
@@ -329,7 +370,14 @@ static int op_flush(const char *path, struct fuse_file_info *fi) {
 }
 
 static int op_release(const char *path, struct fuse_file_info *fi) {
-    (void)path; (void)fi;
+    (void)path;
+    MacUdfFuseCallbacks *cb = get_cb();
+    if (fi && fi->fh == 1) {
+        fi->fh = 0;
+        if (cb && cb->release_write) {
+            cb->release_write(cb->ctx);
+        }
+    }
     return 0;
 }
 

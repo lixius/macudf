@@ -1,6 +1,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::fs::MetadataExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +53,8 @@ struct MacUdfFuseCallbacks {
     truncate: unsafe extern "C" fn(*mut c_void, *const c_char, i64) -> c_int,
     utimens: unsafe extern "C" fn(*mut c_void, *const c_char, i64) -> c_int,
     statfs: unsafe extern "C" fn(*mut c_void, *mut MacUdfStatFs) -> c_int,
+    open_write: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
+    release_write: unsafe extern "C" fn(*mut c_void),
 }
 
 #[repr(C)]
@@ -231,20 +234,23 @@ unsafe extern "C" fn cb_getattr<D: OpticalDevice + Send + 'static>(
     path: *const c_char,
     out_st: *mut MacUdfStat,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(guard) = c.fs.lock() else {
-        return -5; // EIO on poisoned lock (never panic across extern "C")
-    };
-    match guard.lookup_path(p) {
-        Ok(attr) => {
-            fill_stat(&attr, unsafe { &mut *out_st });
-            0
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(guard) = c.fs.lock() else {
+            return -5;
+        };
+        match guard.lookup_path(p) {
+            Ok(attr) => {
+                fill_stat(&attr, unsafe { &mut *out_st });
+                0
+            }
+            Err(e) => -e.to_errno(),
         }
-        Err(e) => -e.to_errno(),
-    }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_readdir<D: OpticalDevice + Send + 'static>(
@@ -253,43 +259,46 @@ unsafe extern "C" fn cb_readdir<D: OpticalDevice + Send + 'static>(
     emit: MacUdfDirEmitFn,
     emit_ctx: *mut c_void,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let entries = {
-        let Ok(guard) = c.fs.lock() else {
-            return -5;
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
         };
-        let ino = match guard.resolve_path_ino(p) {
-            Ok(i) => i,
-            Err(e) => return -e.to_errno(),
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let entries = {
+            let Ok(guard) = c.fs.lock() else {
+                return -5;
+            };
+            let ino = match guard.resolve_path_ino(p) {
+                Ok(i) => i,
+                Err(e) => return -e.to_errno(),
+            };
+            match guard.readdir(ino) {
+                Ok(list) => list,
+                Err(e) => return -e.to_errno(),
+            }
         };
-        match guard.readdir(ino) {
-            Ok(list) => list,
-            Err(e) => return -e.to_errno(),
+        for (_ino, name, attr) in entries {
+            let Ok(cname) = CString::new(name) else {
+                continue;
+            };
+            let mut st = MacUdfStat {
+                ino: 0,
+                size: 0,
+                mode: 0,
+                nlink: 0,
+                atime_sec: 0,
+                mtime_sec: 0,
+                ctime_sec: 0,
+            };
+            fill_stat(&attr, &mut st);
+            let rc = unsafe { emit(emit_ctx, cname.as_ptr(), &st) };
+            if rc != 0 {
+                break;
+            }
         }
-    };
-    for (_ino, name, attr) in entries {
-        let Ok(cname) = CString::new(name) else {
-            continue;
-        };
-        let mut st = MacUdfStat {
-            ino: 0,
-            size: 0,
-            mode: 0,
-            nlink: 0,
-            atime_sec: 0,
-            mtime_sec: 0,
-            ctime_sec: 0,
-        };
-        fill_stat(&attr, &mut st);
-        let rc = unsafe { emit(emit_ctx, cname.as_ptr(), &st) };
-        if rc != 0 {
-            break;
-        }
-    }
-    0
+        0
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_read<D: OpticalDevice + Send + 'static>(
@@ -299,30 +308,33 @@ unsafe extern "C" fn cb_read<D: OpticalDevice + Send + 'static>(
     size: usize,
     offset: i64,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    if offset < 0 {
-        return -22;
-    }
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let ino = match guard.resolve_path_ino(p) {
-        Ok(i) => i,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.read(ino, offset as u64, size) {
-        Ok(bytes) => {
-            let n = bytes.len().min(size);
-            if n > 0 {
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n) };
-            }
-            n as c_int
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        if offset < 0 {
+            return -22;
         }
-        Err(e) => -e.to_errno(),
-    }
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let ino = match guard.resolve_path_ino(p) {
+            Ok(i) => i,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.read(ino, offset as u64, size) {
+            Ok(bytes) => {
+                let n = bytes.len().min(size);
+                if n > 0 {
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n) };
+                }
+                n as c_int
+            }
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_write<D: OpticalDevice + Send + 'static>(
@@ -332,29 +344,32 @@ unsafe extern "C" fn cb_write<D: OpticalDevice + Send + 'static>(
     size: usize,
     offset: i64,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    if offset < 0 {
-        return -22;
-    }
-    let data = if size == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(buf, size) }
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let ino = match guard.resolve_path_ino(p) {
-        Ok(i) => i,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.write(ino, offset as u64, data) {
-        Ok(n) => n as c_int,
-        Err(e) => -e.to_errno(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        if offset < 0 {
+            return -22;
+        }
+        let data = if size == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(buf, size) }
+        };
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let ino = match guard.resolve_path_ino(p) {
+            Ok(i) => i,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.write(ino, offset as u64, data) {
+            Ok(n) => n as c_int,
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_create<D: OpticalDevice + Send + 'static>(
@@ -362,21 +377,24 @@ unsafe extern "C" fn cb_create<D: OpticalDevice + Send + 'static>(
     path: *const c_char,
     _mode: u32,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let (parent, name) = match guard.resolve_parent_and_name(p) {
-        Ok(v) => v,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.create(parent, &name) {
-        Ok(_) => 0,
-        Err(e) => -e.to_errno(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let (parent, name) = match guard.resolve_parent_and_name(p) {
+            Ok(v) => v,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.create(parent, &name) {
+            Ok(_) => 0,
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_mkdir<D: OpticalDevice + Send + 'static>(
@@ -384,63 +402,72 @@ unsafe extern "C" fn cb_mkdir<D: OpticalDevice + Send + 'static>(
     path: *const c_char,
     _mode: u32,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let (parent, name) = match guard.resolve_parent_and_name(p) {
-        Ok(v) => v,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.mkdir(parent, &name) {
-        Ok(_) => 0,
-        Err(e) => -e.to_errno(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let (parent, name) = match guard.resolve_parent_and_name(p) {
+            Ok(v) => v,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.mkdir(parent, &name) {
+            Ok(_) => 0,
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_unlink<D: OpticalDevice + Send + 'static>(
     ctx: *mut c_void,
     path: *const c_char,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let (parent, name) = match guard.resolve_parent_and_name(p) {
-        Ok(v) => v,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.unlink(parent, &name) {
-        Ok(()) => 0,
-        Err(e) => -e.to_errno(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let (parent, name) = match guard.resolve_parent_and_name(p) {
+            Ok(v) => v,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.unlink(parent, &name) {
+            Ok(()) => 0,
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_rmdir<D: OpticalDevice + Send + 'static>(
     ctx: *mut c_void,
     path: *const c_char,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let (parent, name) = match guard.resolve_parent_and_name(p) {
-        Ok(v) => v,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.rmdir(parent, &name) {
-        Ok(()) => 0,
-        Err(e) => -e.to_errno(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let (parent, name) = match guard.resolve_parent_and_name(p) {
+            Ok(v) => v,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.rmdir(parent, &name) {
+            Ok(()) => 0,
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_rename<D: OpticalDevice + Send + 'static>(
@@ -448,25 +475,28 @@ unsafe extern "C" fn cb_rename<D: OpticalDevice + Send + 'static>(
     from: *const c_char,
     to: *const c_char,
 ) -> c_int {
-    let (Some(src), Some(dst)) = (unsafe { path_str(from) }, unsafe { path_str(to) }) else {
-        return -22;
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let (sp, sn) = match guard.resolve_parent_and_name(src) {
-        Ok(v) => v,
-        Err(e) => return -e.to_errno(),
-    };
-    let (dp, dn) = match guard.resolve_parent_and_name(dst) {
-        Ok(v) => v,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.rename(sp, &sn, dp, &dn) {
-        Ok(()) => 0,
-        Err(e) => -e.to_errno(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(src), Some(dst)) = (unsafe { path_str(from) }, unsafe { path_str(to) }) else {
+            return -22;
+        };
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let (sp, sn) = match guard.resolve_parent_and_name(src) {
+            Ok(v) => v,
+            Err(e) => return -e.to_errno(),
+        };
+        let (dp, dn) = match guard.resolve_parent_and_name(dst) {
+            Ok(v) => v,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.rename(sp, &sn, dp, &dn) {
+            Ok(()) => 0,
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_truncate<D: OpticalDevice + Send + 'static>(
@@ -474,24 +504,27 @@ unsafe extern "C" fn cb_truncate<D: OpticalDevice + Send + 'static>(
     path: *const c_char,
     new_size: i64,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    if new_size < 0 {
-        return -22;
-    }
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let ino = match guard.resolve_path_ino(p) {
-        Ok(i) => i,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.truncate(ino, new_size as u64) {
-        Ok(_) => 0,
-        Err(e) => -e.to_errno(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        if new_size < 0 {
+            return -22;
+        }
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let ino = match guard.resolve_path_ino(p) {
+            Ok(i) => i,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.truncate(ino, new_size as u64) {
+            Ok(_) => 0,
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_utimens<D: OpticalDevice + Send + 'static>(
@@ -499,34 +532,70 @@ unsafe extern "C" fn cb_utimens<D: OpticalDevice + Send + 'static>(
     path: *const c_char,
     mtime_sec: i64,
 ) -> c_int {
-    let Some(p) = (unsafe { path_str(path) }) else {
-        return -22;
-    };
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(mut guard) = c.fs.lock() else {
-        return -5;
-    };
-    let ino = match guard.resolve_path_ino(p) {
-        Ok(i) => i,
-        Err(e) => return -e.to_errno(),
-    };
-    match guard.setattr(ino, None, Some(mtime_sec)) {
-        Ok(_) => 0,
-        Err(e) => -e.to_errno(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return -22;
+        };
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return -5;
+        };
+        let ino = match guard.resolve_path_ino(p) {
+            Ok(i) => i,
+            Err(e) => return -e.to_errno(),
+        };
+        match guard.setattr(ino, None, Some(mtime_sec)) {
+            Ok(_) => 0,
+            Err(e) => -e.to_errno(),
+        }
+    }))
+    .unwrap_or(-5)
 }
 
 unsafe extern "C" fn cb_statfs<D: OpticalDevice + Send + 'static>(
     ctx: *mut c_void,
     out_sf: *mut MacUdfStatFs,
 ) -> c_int {
-    let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let Ok(guard) = c.fs.lock() else {
-        return -5;
-    };
-    let sf = guard.statfs();
-    fill_statfs(&sf, unsafe { &mut *out_sf });
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(guard) = c.fs.lock() else {
+            return -5;
+        };
+        let sf = guard.statfs();
+        fill_statfs(&sf, unsafe { &mut *out_sf });
+        0
+    }))
+    .unwrap_or(-5)
+}
+
+unsafe extern "C" fn cb_open_write<D: OpticalDevice + Send + 'static>(
+    ctx: *mut c_void,
+    path: *const c_char,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { path_str(path) }) else {
+            return 0;
+        };
+        if p.split('/').any(macudf_vfs::is_macos_junk_name) {
+            return 0;
+        }
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        let Ok(mut guard) = c.fs.lock() else {
+            return 0;
+        };
+        guard.inc_open_write_handles();
+        1
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn cb_release_write<D: OpticalDevice + Send + 'static>(ctx: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let c = unsafe { &*(ctx as *const FuseContext<D>) };
+        if let Ok(mut guard) = c.fs.lock() {
+            guard.dec_open_write_handles();
+        }
+    }));
 }
 
 struct SendSession(*mut MacFuse3Session);
@@ -576,6 +645,8 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
             truncate: cb_truncate::<D>,
             utimens: cb_utimens::<D>,
             statfs: cb_statfs::<D>,
+            open_write: cb_open_write::<D>,
+            release_write: cb_release_write::<D>,
         };
 
         let mut err_buf = [0 as c_char; 512];
@@ -677,8 +748,8 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
 
         // 1. Try direct kernel `/sbin/umount` first (bounded 2s; never calls stat() if it times out).
         let mut timed_out = false;
-        let mut clean_unmount = false;
-        if !self.loop_exited.load(Ordering::SeqCst) {
+        let mut clean_unmount = self.loop_exited.load(Ordering::SeqCst);
+        if !clean_unmount {
             let mp = self.mountpoint.as_os_str();
             match crate::run_cmd_with_timeout("/sbin/umount", &[mp], Duration::from_secs(2)) {
                 crate::CmdOutcome::Success => clean_unmount = true,
@@ -749,8 +820,13 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
         // Only remove the empty mountpoint dir when unmount cleanly detached (never touch a timed-out vnode!)
         if clean_unmount && !timed_out {
             let _ = std::fs::remove_dir(&self.mountpoint);
+            Ok(())
+        } else {
+            Err(MountError::UnmountFailed(format!(
+                "Mountpoint {} did not unmount cleanly (timed_out={timed_out})",
+                self.mountpoint.display()
+            )))
         }
-        Ok(())
     }
 }
 

@@ -2,6 +2,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static VOL_SET_RAND_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn random_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return u64::from_le_bytes(buf);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = VOL_SET_RAND_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    nanos
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ pid.rotate_left(17)
+        ^ seq.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
 
 use macudf_mmc::{CloseFunction, DiscStatus, MAX_TRANSFER_SECTORS, OpticalDevice, SECTOR_SIZE};
 
@@ -233,6 +255,8 @@ impl<D: OpticalDevice> UdfVolume<D> {
     }
 
     /// Compute a stable hex fingerprint for this volume (used to scope persistent staging directories).
+    /// Incorporates PVD VolumeSetIdentifier and RecordingDateAndTime so two separately formatted
+    /// discs with the same label and capacity never share a persistent staging directory.
     pub fn volume_fingerprint(&self) -> String {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, bytes: &[u8]| {
@@ -242,6 +266,10 @@ impl<D: OpticalDevice> UdfVolume<D> {
             }
         };
         mix(&mut h, self.vds.volume_label.as_bytes());
+        mix(&mut h, &[0]);
+        mix(&mut h, self.vds.volume_set_id.as_bytes());
+        mix(&mut h, &[0]);
+        mix(&mut h, &self.vds.pvd_recording_time);
         mix(&mut h, &self.vds.partition_start.to_le_bytes());
         mix(&mut h, &self.vds.partition_length.to_le_bytes());
         mix(&mut h, &self.vds.tag_serial.to_le_bytes());
@@ -280,10 +308,13 @@ impl<D: OpticalDevice> UdfVolume<D> {
         let total_sectors = track.free_blocks;
         let partition_length = total_sectors - PARTITION_START;
         let ts = UdfTimestamp::now_utc();
+        let mut pvd_recording_time = [0u8; 12];
+        ts.write(&mut pvd_recording_time);
         let tag_serial: u16 = 1;
+        let rand_id = random_u64();
         let vol_set_id = format!(
-            "{:04X}{:02X}{:02X}{:02X}{:02X}{:02X}MACUDF",
-            ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
+            "{:04X}{:02X}{:02X}{:02X}{:02X}{:02X}_{:016X}_MACUDF",
+            ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, rand_id
         );
 
         // Allocate initial sectors 0..275 (275 sectors = 550 KiB written sequentially in one burst!)
@@ -412,6 +443,8 @@ impl<D: OpticalDevice> UdfVolume<D> {
 
         let vds = VolumeDescriptors {
             volume_label: volume_label.to_string(),
+            volume_set_id: vol_set_id,
+            pvd_recording_time,
             logical_block_size: SECTOR_SIZE as u32,
             partition_start: PARTITION_START,
             partition_length,
@@ -563,22 +596,59 @@ impl<D: OpticalDevice> UdfVolume<D> {
         parse_vds_sectors(&sectors, mvds_ext, rvds_ext)
     }
 
+    fn validate_candidate_vat(
+        device: &mut D,
+        vds: &VolumeDescriptors,
+        vat: &ParsedVat,
+    ) -> bool {
+        let Ok(fsd_phys) = Self::resolve_lba_raw(vds, Some(vat), vds.fsd_location.location) else {
+            return false;
+        };
+        let Ok(fsd_sec) = device.read_sector(fsd_phys) else {
+            return false;
+        };
+        let Ok(root_icb) = parse_fsd_root_icb(&fsd_sec) else {
+            return false;
+        };
+        let Ok(root_phys) = Self::resolve_lba_raw(vds, Some(vat), root_icb.location) else {
+            return false;
+        };
+        let Ok(root_sec) = device.read_sector(root_phys) else {
+            return false;
+        };
+        ParsedIcb::parse(&root_sec)
+            .map(|icb| icb.file_type == file_type::DIRECTORY)
+            .unwrap_or(false)
+    }
+
     fn try_parse_vat_sector(
         device: &mut D,
         vds: &VolumeDescriptors,
         sec: &[u8],
         lba: u32,
     ) -> Option<(ParsedVat, u32)> {
+        let rel_lbn = lba.checked_sub(vds.partition_start)?;
         let icb = ParsedIcb::parse(sec).ok()?;
+        // Per ECMA-167 3/7.2.1, a genuine VAT ICB's DescriptorTag.TagLocation MUST equal its
+        // physical-partition-relative LBN. This prevents backed-up .iso/.img file payloads
+        // containing embedded VAT sectors from ever being misidentified as this disc's VAT.
+        if icb.tag_location != rel_lbn {
+            return None;
+        }
         if icb.file_type == file_type::VAT {
             let data = Self::read_icb_data_raw(device, vds, None, &icb).ok()?;
             let vat = ParsedVat::parse_udf201(&data).ok()?;
-            return Some((vat, lba - vds.partition_start));
+            if Self::validate_candidate_vat(device, vds, &vat) {
+                return Some((vat, rel_lbn));
+            }
+            return None;
         }
         if icb.file_type == file_type::UNSPECIFIED {
             if let Ok(data) = Self::read_icb_data_raw(device, vds, None, &icb) {
                 if let Ok(vat) = ParsedVat::parse_udf150(&data) {
-                    return Some((vat, lba - vds.partition_start));
+                    if Self::validate_candidate_vat(device, vds, &vat) {
+                        return Some((vat, rel_lbn));
+                    }
                 }
             }
         }

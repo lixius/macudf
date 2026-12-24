@@ -6,17 +6,21 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use macudf_mmc::OpticalDevice;
 use macudf_vfs::{OverlayFs, ROOT_INO, VAttr, VFileType, VfsError};
 
 use crate::error::{MountError, Result};
+
+const MAX_RPC_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_NFS_CONNS: usize = 32;
 
 const RPC_CALL: u32 = 0;
 const RPC_REPLY: u32 = 1;
@@ -333,10 +337,10 @@ fn read_rpc_record(stream: &mut TcpStream) -> std::io::Result<RpcReadOutcome> {
         let word = u32::from_be_bytes(hdr);
         let last_frag = (word & 0x8000_0000) != 0;
         let len = (word & 0x7FFF_FFFF) as usize;
-        if len > 8 * 1024 * 1024 {
+        if len > MAX_RPC_MESSAGE_BYTES || msg.len().saturating_add(len) > MAX_RPC_MESSAGE_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "RPC fragment exceeds 8 MiB limit",
+                "RPC message exceeds 8 MiB limit",
             ));
         }
         let start = msg.len();
@@ -364,29 +368,35 @@ fn write_rpc_reply_header(w: &mut XdrWriter, xid: u32, accept_stat: u32) {
     w.write_u32(accept_stat);
 }
 
-fn handle_mount_proc(proc_num: u32, r: &mut XdrReader<'_>, w: &mut XdrWriter, auth: &NfsAuthState) {
+fn handle_mount_proc(
+    proc_num: u32,
+    r: &mut XdrReader<'_>,
+    w: &mut XdrWriter,
+    auth: &NfsAuthState,
+) -> bool {
     match proc_num {
-        0 => {} // NULL
+        0 => true, // NULL
         1 => {
             // MNT
             let dirpath = r.read_string().unwrap_or_default();
             if let Some(ref expected) = auth.export_path {
                 if dirpath != *expected {
                     w.write_u32(NFS3ERR_ACCES);
-                    return;
+                    return true;
                 }
             }
             if auth.one_shot_mnt && auth.mnt_consumed.swap(true, Ordering::SeqCst) {
                 w.write_u32(NFS3ERR_ACCES);
-                return;
+                return true;
             }
             w.write_u32(NFS3_OK); // MNT3_OK
             w.write_fh(&auth.fh_secret, ROOT_INO);
             w.write_u32(2); // auth_flavors count: AUTH_NONE (0), AUTH_SYS (1)
             w.write_u32(0);
             w.write_u32(1);
+            true
         }
-        3 | 4 => {} // UMNT / UMNTALL
+        3 | 4 => true, // UMNT / UMNTALL
         5 => {
             // EXPORT: never disclose secret export path tokens
             if auth.export_path.is_some() {
@@ -397,8 +407,9 @@ fn handle_mount_proc(proc_num: u32, r: &mut XdrReader<'_>, w: &mut XdrWriter, au
                 w.write_bool(false); // no group restrictions
                 w.write_bool(false); // end of list
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -992,82 +1003,101 @@ fn serve_connection<D: OpticalDevice>(
     fs: Arc<Mutex<OverlayFs<D>>>,
     stop: Arc<AtomicBool>,
     auth: Arc<NfsAuthState>,
+    active_conns: Arc<AtomicUsize>,
 ) {
-    // On macOS/BSD, accept() inherits O_NONBLOCK from a non-blocking TcpListener!
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let (uid, gid) = current_uid_gid();
-
-    let debug = std::env::var_os("MACUDF_NFS_DEBUG").is_some();
-    while !stop.load(Ordering::Relaxed) {
-        let req = match read_rpc_record(&mut stream) {
-            Ok(RpcReadOutcome::Message(bytes)) => bytes,
-            Ok(RpcReadOutcome::IdleTimeout) => continue,
-            Ok(RpcReadOutcome::Eof) => break,
-            Err(_) => break,
-        };
-
-        let mut r = XdrReader::new(&req);
-        let (Some(xid), Some(msg_type)) = (r.read_u32(), r.read_u32()) else {
-            break;
-        };
-        if msg_type != RPC_CALL {
-            continue;
+    struct ConnGuard(Arc<AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
         }
-        let (Some(_rpc_ver), Some(prog), Some(_vers), Some(proc_num)) =
-            (r.read_u32(), r.read_u32(), r.read_u32(), r.read_u32())
-        else {
-            break;
-        };
-        // Skip credential & verifier auth blobs
-        let _cred_flavor = r.read_u32();
-        let _ = r.skip_opaque();
-        let _verf_flavor = r.read_u32();
-        let _ = r.skip_opaque();
+    }
+    let _conn_guard = ConnGuard(active_conns);
 
-        let mut w = XdrWriter::new();
-        match prog {
-            PROG_MOUNT => {
-                write_rpc_reply_header(&mut w, xid, SUCCESS);
-                handle_mount_proc(proc_num, &mut r, &mut w, &auth);
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        // On macOS/BSD, accept() inherits O_NONBLOCK from a non-blocking TcpListener!
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let (uid, gid) = current_uid_gid();
+
+        let debug = std::env::var_os("MACUDF_NFS_DEBUG").is_some();
+        while !stop.load(Ordering::Relaxed) {
+            let req = match read_rpc_record(&mut stream) {
+                Ok(RpcReadOutcome::Message(bytes)) => bytes,
+                Ok(RpcReadOutcome::IdleTimeout) => continue,
+                Ok(RpcReadOutcome::Eof) => break,
+                Err(_) => break,
+            };
+
+            let mut r = XdrReader::new(&req);
+            let (Some(xid), Some(msg_type)) = (r.read_u32(), r.read_u32()) else {
+                break;
+            };
+            if msg_type != RPC_CALL {
+                continue;
             }
-            PROG_NFS => {
-                write_rpc_reply_header(&mut w, xid, SUCCESS);
-                match handle_nfs_proc(&fs, proc_num, &mut r, &mut w, uid, gid, &auth.fh_secret) {
-                    NfsProcOutcome::Ok => {}
-                    NfsProcOutcome::GarbageArgs => {
-                        w.buf.clear();
-                        write_rpc_reply_header(&mut w, xid, GARBAGE_ARGS);
-                    }
-                    NfsProcOutcome::ProcUnavail => {
+            let (Some(_rpc_ver), Some(prog), Some(_vers), Some(proc_num)) =
+                (r.read_u32(), r.read_u32(), r.read_u32(), r.read_u32())
+            else {
+                break;
+            };
+            // Skip credential & verifier auth blobs
+            let _cred_flavor = r.read_u32();
+            let _ = r.skip_opaque();
+            let _verf_flavor = r.read_u32();
+            let _ = r.skip_opaque();
+
+            let mut w = XdrWriter::new();
+            match prog {
+                PROG_MOUNT => {
+                    write_rpc_reply_header(&mut w, xid, SUCCESS);
+                    if !handle_mount_proc(proc_num, &mut r, &mut w, &auth) {
                         w.buf.clear();
                         write_rpc_reply_header(&mut w, xid, PROC_UNAVAIL);
                     }
                 }
+                PROG_NFS => {
+                    write_rpc_reply_header(&mut w, xid, SUCCESS);
+                    match handle_nfs_proc(&fs, proc_num, &mut r, &mut w, uid, gid, &auth.fh_secret)
+                    {
+                        NfsProcOutcome::Ok => {}
+                        NfsProcOutcome::GarbageArgs => {
+                            w.buf.clear();
+                            write_rpc_reply_header(&mut w, xid, GARBAGE_ARGS);
+                        }
+                        NfsProcOutcome::ProcUnavail => {
+                            w.buf.clear();
+                            write_rpc_reply_header(&mut w, xid, PROC_UNAVAIL);
+                        }
+                    }
+                }
+                _ => {
+                    write_rpc_reply_header(&mut w, xid, PROG_UNAVAIL);
+                }
             }
-            _ => {
-                write_rpc_reply_header(&mut w, xid, PROG_UNAVAIL);
+            if debug {
+                let status_word = if w.buf.len() >= 28 {
+                    u32::from_be_bytes(w.buf[24..28].try_into().unwrap())
+                } else {
+                    0
+                };
+                eprintln!(
+                    "[nfs3] prog={prog} proc={proc_num} reply_len={} status={status_word}",
+                    w.buf.len()
+                );
+            }
+            if write_rpc_record(&mut stream, &w.buf).is_err() {
+                break;
             }
         }
-        if debug {
-            let status_word = if w.buf.len() >= 28 {
-                u32::from_be_bytes(w.buf[24..28].try_into().unwrap())
-            } else {
-                0
-            };
-            eprintln!("[nfs3] prog={prog} proc={proc_num} reply_len={} status={status_word}", w.buf.len());
-        }
-        if write_rpc_record(&mut stream, &w.buf).is_err() {
-            break;
-        }
-    }
+    }));
 }
 
 pub struct Nfs3MountHandle {
     mountpoint: PathBuf,
     port: u16,
     stop: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
     accept_thread: Option<JoinHandle<()>>,
     unmounted: bool,
 }
@@ -1076,13 +1106,15 @@ impl Nfs3MountHandle {
     fn start_server_internal<D: OpticalDevice + Send + 'static>(
         fs: Arc<Mutex<OverlayFs<D>>>,
         auth: Arc<NfsAuthState>,
-    ) -> Result<(u16, Arc<AtomicBool>, JoinHandle<()>)> {
+    ) -> Result<(u16, Arc<AtomicBool>, Arc<AtomicUsize>, JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_conns_bg = Arc::clone(&active_conns);
 
         let accept_thread = thread::Builder::new()
             .name("macudf-nfs3-accept".into())
@@ -1090,22 +1122,42 @@ impl Nfs3MountHandle {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _addr)) => {
+                            if active_conns_bg.load(Ordering::SeqCst) >= MAX_NFS_CONNS {
+                                drop(stream);
+                                continue;
+                            }
+                            active_conns_bg.fetch_add(1, Ordering::SeqCst);
                             let fs_clone = Arc::clone(&fs);
                             let stop_conn = Arc::clone(&stop_bg);
                             let auth_conn = Arc::clone(&auth);
-                            let _ = thread::Builder::new()
+                            let conns_clone = Arc::clone(&active_conns_bg);
+                            if thread::Builder::new()
                                 .name("macudf-nfs3-conn".into())
-                                .spawn(move || serve_connection(stream, fs_clone, stop_conn, auth_conn));
+                                .spawn(move || {
+                                    serve_connection(
+                                        stream,
+                                        fs_clone,
+                                        stop_conn,
+                                        auth_conn,
+                                        conns_clone,
+                                    )
+                                })
+                                .is_err()
+                            {
+                                active_conns_bg.fetch_sub(1, Ordering::SeqCst);
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
                     }
                 }
             })?;
 
-        Ok((port, stop, accept_thread))
+        Ok((port, stop, active_conns, accept_thread))
     }
 
     pub fn start_server_only<D: OpticalDevice + Send + 'static>(
@@ -1120,7 +1172,8 @@ impl Nfs3MountHandle {
             one_shot_mnt: false,
             mnt_consumed: AtomicBool::new(false),
         });
-        Self::start_server_internal(fs, auth)
+        let (port, stop, _conns, handle) = Self::start_server_internal(fs, auth)?;
+        Ok((port, stop, handle))
     }
 
     /// Start server with full hardened auth (random 64-bit FH secret + one-shot secret export path).
@@ -1139,7 +1192,7 @@ impl Nfs3MountHandle {
             one_shot_mnt: true,
             mnt_consumed: AtomicBool::new(false),
         });
-        let (port, stop, handle) = Self::start_server_internal(fs, auth)?;
+        let (port, stop, _conns, handle) = Self::start_server_internal(fs, auth)?;
         Ok((port, export_path, stop, handle))
     }
 
@@ -1147,7 +1200,19 @@ impl Nfs3MountHandle {
         fs: Arc<Mutex<OverlayFs<D>>>,
         mountpoint: &Path,
     ) -> Result<Self> {
-        let (port, export_path, stop, accept_thread) = Self::start_hardened_server_only(fs)?;
+        let rand16 = random_bytes_16();
+        let mut fh_secret = [0u8; 8];
+        let mut exp_secret = [0u8; 8];
+        fh_secret.copy_from_slice(&rand16[0..8]);
+        exp_secret.copy_from_slice(&rand16[8..16]);
+        let export_path = format!("/macudf-{}", hex_encode_8(&exp_secret));
+        let auth = Arc::new(NfsAuthState {
+            fh_secret,
+            export_path: Some(export_path.clone()),
+            one_shot_mnt: true,
+            mnt_consumed: AtomicBool::new(false),
+        });
+        let (port, stop, active_conns, accept_thread) = Self::start_server_internal(fs, auth)?;
 
         let opts = format!(
             "vers=3,tcp,port={port},mountport={port},nolocks,noac,nfc,soft,intr,rsize=65536,wsize=65536"
@@ -1159,7 +1224,7 @@ impl Nfs3MountHandle {
             .output()?;
 
         if !output.status.success() {
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::SeqCst);
             let _ = accept_thread.join();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(MountError::MountFailed(format!(
@@ -1172,6 +1237,7 @@ impl Nfs3MountHandle {
             mountpoint: mountpoint.to_path_buf(),
             port,
             stop,
+            active_conns,
             accept_thread: Some(accept_thread),
             unmounted: false,
         })
@@ -1186,12 +1252,23 @@ impl Nfs3MountHandle {
             return Ok(());
         }
         self.unmounted = true;
-        let _ = crate::bounded_unmount(&self.mountpoint);
-        self.stop.store(true, Ordering::Relaxed);
+        let clean = crate::bounded_unmount(&self.mountpoint);
+        self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
-        Ok(())
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while self.active_conns.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if clean {
+            Ok(())
+        } else {
+            Err(MountError::UnmountFailed(format!(
+                "Mountpoint {} did not unmount cleanly",
+                self.mountpoint.display()
+            )))
+        }
     }
 }
 

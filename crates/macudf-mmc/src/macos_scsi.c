@@ -52,8 +52,17 @@ static void extract_string_prop(io_registry_entry_t entry, CFStringRef key, char
     }
 }
 
-static void find_child_bsd_media(io_service_t service, char *bsd_name, size_t bsd_name_len, int32_t *has_media, int32_t *is_mounted) {
+static void find_child_bsd_media(
+    io_service_t service,
+    char *bsd_name,
+    size_t bsd_name_len,
+    char *volume_kind,
+    size_t volume_kind_len,
+    int32_t *has_media,
+    int32_t *is_mounted
+) {
     bsd_name[0] = '\0';
+    if (volume_kind && volume_kind_len > 0) volume_kind[0] = '\0';
     *has_media = 0;
     *is_mounted = 0;
 
@@ -103,7 +112,28 @@ static void find_child_bsd_media(io_service_t service, char *bsd_name, size_t bs
             if (strncmp(mounts[i].f_mntfromname, prefix, plen) == 0 &&
                 (mounts[i].f_mntfromname[plen] == '\0' || mounts[i].f_mntfromname[plen] == 's')) {
                 *is_mounted = 1;
+                if (volume_kind && volume_kind_len > 0 && mounts[i].f_fstypename[0] != '\0') {
+                    snprintf(volume_kind, volume_kind_len, "%s", mounts[i].f_fstypename);
+                }
                 break;
+            }
+        }
+        if (volume_kind && volume_kind_len > 0 && volume_kind[0] == '\0') {
+            DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+            if (session) {
+                DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd_name);
+                if (disk) {
+                    CFDictionaryRef desc = DADiskCopyDescription(disk);
+                    if (desc) {
+                        CFTypeRef kind_ref = CFDictionaryGetValue(desc, kDADiskDescriptionVolumeKindKey);
+                        if (kind_ref) {
+                            copy_cfstring_trimmed(kind_ref, volume_kind, volume_kind_len);
+                        }
+                        CFRelease(desc);
+                    }
+                    CFRelease(disk);
+                }
+                CFRelease(session);
             }
         }
     }
@@ -214,7 +244,15 @@ int32_t macudf_list_drives(MacOpticalDriveInfo *out_drives, size_t max_count) {
             extract_device_char(service, CFSTR("Product Name"), CFSTR("Product Identification"), info->product, sizeof(info->product));
             extract_device_char(service, CFSTR("Product Revision Level"), CFSTR("Product Revision Level"), info->revision, sizeof(info->revision));
 
-            find_child_bsd_media(service, info->bsd_name, sizeof(info->bsd_name), &info->has_media, &info->is_mounted);
+            find_child_bsd_media(
+                service,
+                info->bsd_name,
+                sizeof(info->bsd_name),
+                info->volume_kind,
+                sizeof(info->volume_kind),
+                &info->has_media,
+                &info->is_mounted
+            );
 
             /* Check exclusive availability via kIOMMCDeviceUserClientTypeID -> MMCDeviceInterface -> SCSITaskDeviceInterface */
             IOCFPlugInInterface **plugin = NULL;
@@ -273,7 +311,7 @@ MacScsiHandle *macudf_open_drive(
     if (unmount_first) {
         char bsd_name[64];
         int32_t has_media = 0, is_mounted = 0;
-        find_child_bsd_media(service, bsd_name, sizeof(bsd_name), &has_media, &is_mounted);
+        find_child_bsd_media(service, bsd_name, sizeof(bsd_name), NULL, 0, &has_media, &is_mounted);
         if (is_mounted && bsd_name[0] != '\0') {
             int um_err = unmount_bsd_disk(bsd_name);
             if (um_err != 0) {
@@ -327,7 +365,7 @@ MacScsiHandle *macudf_open_drive(
         if (unmount_first) {
             char bsd_name[64];
             int32_t has_media = 0, is_mounted = 0;
-            find_child_bsd_media(service, bsd_name, sizeof(bsd_name), &has_media, &is_mounted);
+            find_child_bsd_media(service, bsd_name, sizeof(bsd_name), NULL, 0, &has_media, &is_mounted);
             if (is_mounted && bsd_name[0] != '\0') {
                 unmount_bsd_disk(bsd_name);
             }
@@ -647,6 +685,18 @@ void macudf_blocker_clear_allowlist(MacMountBlocker *blocker) {
     pthread_mutex_unlock(&blocker->lock);
 }
 
+static void mount_callback(DADiskRef disk, DADissenterRef dissenter, void *context) {
+    (void)disk;
+    UnmountCtx *ctx = (UnmountCtx *)context;
+    if (dissenter) {
+        ctx->status = (int)DADissenterGetStatus(dissenter);
+    } else {
+        ctx->status = 0;
+    }
+    ctx->done = 1;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
 int32_t macudf_blocker_allow_and_mount_bsd(MacMountBlocker *blocker, const char *bsd_name) {
     if (!blocker || !bsd_name || bsd_name[0] == '\0') return -1;
 
@@ -673,10 +723,18 @@ int32_t macudf_blocker_allow_and_mount_bsd(MacMountBlocker *blocker, const char 
         CFRelease(session);
         return -3;
     }
-    DADiskMount(disk, NULL, kDADiskMountOptionWhole, NULL, NULL);
+    /* Schedule session on the current run loop and pump briefly so DiskArbitration actually
+     * dispatches the mount request before the session is released. */
+    UnmountCtx ctx = {0, 0};
+    DASessionScheduleWithRunLoop(session, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+    DADiskMount(disk, NULL, kDADiskMountOptionWhole, mount_callback, &ctx);
+    for (int i = 0; i < 15 && !ctx.done; i++) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
+    }
+    DASessionUnscheduleFromRunLoop(session, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
     CFRelease(disk);
     CFRelease(session);
-    return 0;
+    return ctx.done ? ctx.status : 0;
 }
 
 void macudf_stop_optical_mount_blocker(MacMountBlocker *blocker) {

@@ -86,6 +86,7 @@ struct ActiveMountInfo: Codable, Sendable {
     let stagedBytes: UInt64
     let dirtyCount: Int
     let isSyncing: Bool
+    let driveDisconnected: Bool?
     let autoSyncSecs: UInt64
     let vatLba: UInt32?
     let nwa: UInt32
@@ -109,6 +110,7 @@ struct ActiveMountInfo: Codable, Sendable {
         case stagedBytes = "staged_bytes"
         case dirtyCount = "dirty_count"
         case isSyncing = "is_syncing"
+        case driveDisconnected = "drive_disconnected"
         case autoSyncSecs = "auto_sync_secs"
         case vatLba = "vat_lba"
     }

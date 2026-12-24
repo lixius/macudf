@@ -893,6 +893,8 @@ pub fn build_fsd_sector(
 #[derive(Debug, Clone)]
 pub struct VolumeDescriptors {
     pub volume_label: String,
+    pub volume_set_id: String,
+    pub pvd_recording_time: [u8; 12],
     pub logical_block_size: u32,
     pub partition_start: u32,
     pub partition_length: u32,
@@ -915,6 +917,8 @@ pub fn parse_vds_sectors(
     let mut partition_length = None;
     let mut partition_access_type = 0u32;
     let mut volume_label = None;
+    let mut volume_set_id = String::new();
+    let mut pvd_recording_time = [0u8; 12];
     let mut logical_block_size = SECTOR_SIZE as u32;
     let mut physical_part_ref = 0u16;
     let mut virtual_part_ref = None;
@@ -929,6 +933,12 @@ pub fn parse_vds_sectors(
         tag_serial = tag.tag_serial_number;
         match tag.tag_id {
             tag_id::TERMINATING_DESC => break,
+            tag_id::PRIMARY_VOLUME_DESC => {
+                if let Ok(vsid) = read_dstring(&sec[72..200]) {
+                    volume_set_id = vsid;
+                }
+                pvd_recording_time.copy_from_slice(&sec[376..388]);
+            }
             tag_id::PARTITION_DESC => {
                 partition_access_type = u32::from_le_bytes(sec[184..188].try_into().unwrap());
                 partition_start = Some(u32::from_le_bytes(sec[188..192].try_into().unwrap()));
@@ -970,6 +980,8 @@ pub fn parse_vds_sectors(
 
     Ok(VolumeDescriptors {
         volume_label: volume_label.ok_or_else(|| UdfError::InvalidUdf("Missing LVD in VDS".into()))?,
+        volume_set_id,
+        pvd_recording_time,
         logical_block_size,
         partition_start: partition_start
             .ok_or_else(|| UdfError::InvalidUdf("Missing PD in VDS".into()))?,

@@ -294,6 +294,7 @@ pub struct SystemDriveInfo {
     pub product: String,
     pub revision: String,
     pub bsd_name: Option<String>,
+    pub volume_kind: Option<String>,
     pub has_media: bool,
     pub is_mounted: bool,
     pub exclusive_available: bool,

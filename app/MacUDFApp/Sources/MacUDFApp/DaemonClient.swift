@@ -6,6 +6,21 @@ import UniformTypeIdentifiers
 
 /// Low-level POSIX Unix Domain Socket request/response transport to `macudf daemon`.
 enum UnixSocketRPC {
+    static func encodeCommand(_ fields: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: fields, options: [])
+        guard let line = String(data: data, encoding: .utf8) else {
+            throw NSError(domain: "MacUDF", code: -3, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to serialize IPC JSON command"
+            ])
+        }
+        return line
+    }
+
+    static func send(socketPath: String, command: [String: Any], timeoutSecs: Int = 600) throws -> Data {
+        let line = try encodeCommand(command)
+        return try send(socketPath: socketPath, jsonLine: line, timeoutSecs: timeoutSecs)
+    }
+
     static func send(socketPath: String, jsonLine: String, timeoutSecs: Int = 600) throws -> Data {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -259,7 +274,7 @@ final class MacUDFController: ObservableObject {
         runAction("正在探测光盘...") { sock in
             let data = try UnixSocketRPC.send(
                 socketPath: sock,
-                jsonLine: #"{"cmd":"probe_drive","drive_index":\#(index)}"#
+                command: ["cmd": "probe_drive", "drive_index": index]
             )
             let resp = try JSONDecoder().decode(ProbeResponse.self, from: data)
             await MainActor.run {
@@ -272,15 +287,12 @@ final class MacUDFController: ObservableObject {
     }
 
     func formatBlankDisc(index: Int = 0) {
-        let safeLabel = formatLabel
-            .replacingOccurrences(of: "\\", with: "")
-            .replacingOccurrences(of: "\"", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let label = safeLabel.isEmpty ? "MACUDF_DISC" : safeLabel
+        let trimmed = formatLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = trimmed.isEmpty ? "MACUDF_DISC" : trimmed
         runAction("正在格式化空白盘为 UDF 2.01...") { sock in
             let data = try UnixSocketRPC.send(
                 socketPath: sock,
-                jsonLine: #"{"cmd":"format","drive_index":\#(index),"label":"\#(label)"}"#
+                command: ["cmd": "format", "drive_index": index, "label": label]
             )
             let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
             await MainActor.run {
@@ -300,7 +312,12 @@ final class MacUDFController: ObservableObject {
         runAction("正在挂载光盘...") { sock in
             let data = try UnixSocketRPC.send(
                 socketPath: sock,
-                jsonLine: #"{"cmd":"mount","drive_index":\#(index),"backend":"\#(backend)","auto_sync_secs":\#(syncSecs)}"#
+                command: [
+                    "cmd": "mount",
+                    "drive_index": index,
+                    "backend": backend,
+                    "auto_sync_secs": syncSecs,
+                ]
             )
             let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
             await MainActor.run {
@@ -319,7 +336,7 @@ final class MacUDFController: ObservableObject {
 
     func syncNow() {
         runAction("正在刻录同步到光盘...") { sock in
-            let data = try UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"sync"}"#)
+            let data = try UnixSocketRPC.send(socketPath: sock, command: ["cmd": "sync"])
             let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
@@ -337,7 +354,10 @@ final class MacUDFController: ObservableObject {
         guard status?.active != nil else { return }
         let sock = socketPath
         Task.detached {
-            _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"set_auto_sync","secs":\#(secs)}"#)
+            _ = try? UnixSocketRPC.send(
+                socketPath: sock,
+                command: ["cmd": "set_auto_sync", "secs": secs]
+            )
         }
     }
 
@@ -345,7 +365,10 @@ final class MacUDFController: ObservableObject {
         autoMount = enabled
         let sock = socketPath
         Task.detached {
-            _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"set_auto_mount","enabled":\#(enabled)}"#)
+            _ = try? UnixSocketRPC.send(
+                socketPath: sock,
+                command: ["cmd": "set_auto_mount", "enabled": enabled]
+            )
         }
     }
 
@@ -364,11 +387,28 @@ final class MacUDFController: ObservableObject {
         }
     }
 
-    func unmount(closeSession: Bool, eject: Bool) {
-        let label = closeSession ? "正在同步并关闭会话弹出..." : (eject ? "正在同步并弹出光盘..." : "正在同步并卸载...")
+    func unmount(closeSession: Bool, eject: Bool, syncFirst: Bool = true) {
+        let label: String
+        if !syncFirst {
+            label = "正在强制卸载（保留本机暂存）..."
+        } else if closeSession {
+            label = "正在同步并关闭会话弹出..."
+        } else if eject {
+            label = "正在同步并弹出光盘..."
+        } else {
+            label = "正在同步并卸载..."
+        }
         runAction(label) { sock in
-            let cmd = #"{"cmd":"unmount","sync_first":true,"close_session":\#(closeSession),"finalize":false,"eject":\#(eject)}"#
-            let data = try UnixSocketRPC.send(socketPath: sock, jsonLine: cmd)
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                command: [
+                    "cmd": "unmount",
+                    "sync_first": syncFirst,
+                    "close_session": closeSession,
+                    "finalize": false,
+                    "eject": eject,
+                ]
+            )
             let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
@@ -546,23 +586,31 @@ final class MacUDFController: ObservableObject {
         pollTimer?.invalidate()
         pollTimer = nil
         let sock = socketPath
-        _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"shutdown"}"#, timeoutSecs: 10)
+        _ = try? UnixSocketRPC.send(socketPath: sock, command: ["cmd": "shutdown"], timeoutSecs: 25)
     }
 
     func shutdownAndQuit() {
         guard !isBusy else { return }
         isBusy = true
-        busyLabel = "正在同步并安全退出..."
+        busyLabel = "正在等待刻录完成并安全退出..."
         didSendShutdown = true
         pollTimer?.invalidate()
         pollTimer = nil
         let sock = socketPath
         let proc = daemonProcess
         Task {
-            await Task.detached {
-                _ = try? UnixSocketRPC.send(socketPath: sock, jsonLine: #"{"cmd":"shutdown"}"#, timeoutSecs: 30)
+            let cleanShutdown = await Task.detached { () -> Bool in
+                (try? UnixSocketRPC.send(
+                    socketPath: sock,
+                    command: ["cmd": "shutdown"],
+                    timeoutSecs: 600
+                )) != nil
             }.value
-            proc?.terminate()
+            // Only send SIGTERM if the daemon failed to respond to graceful shutdown;
+            // when shutdown succeeded, the daemon has already flushed & exited cleanly!
+            if !cleanShutdown {
+                proc?.terminate()
+            }
             NSApplication.shared.terminate(nil)
         }
     }

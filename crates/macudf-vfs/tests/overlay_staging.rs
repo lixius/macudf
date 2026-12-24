@@ -594,3 +594,473 @@ fn persistent_staging_journal_recovers_after_simulated_crash() {
 
     let _ = std::fs::remove_dir_all(&stage_root);
 }
+
+#[test]
+fn journal_v2_handles_delete_recreate_swap_rename_cross_disc_and_vat_mismatch() {
+    use std::time::Duration;
+
+    let stage_root = |tag: &str| {
+        let p = std::env::temp_dir().join(format!("macudf-v041-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        p
+    };
+
+    // Case A: Delete committed /a.txt and create a NEW /a.txt, crash, recover, sync
+    {
+        let root = stage_root("del-recreate");
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let mut vol = UdfVolume::format_blank(dev, "J_A").unwrap();
+        vol.write_file("/a.txt", b"OLD".to_vec()).unwrap();
+        let dev = {
+            let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+            ov.unlink(ROOT_INO, "a.txt").unwrap();
+            let f = ov.create(ROOT_INO, "a.txt").unwrap();
+            ov.write(f.ino, 0, b"NEW CONTENT").unwrap();
+            ov.into_volume().into_device()
+        };
+        let mut ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
+        assert!(
+            ov2.last_write_instant().is_none(),
+            "recovered pending changes must NOT auto-burn before user confirmation"
+        );
+        let ino = ov2.resolve_path_ino("/a.txt").unwrap();
+        assert_eq!(ov2.read(ino, 0, 100).unwrap(), b"NEW CONTENT");
+        ov2.sync_to_disc().unwrap();
+        let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
+        assert_eq!(cold.read_file("/a.txt").unwrap(), b"NEW CONTENT");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Case B: Swap rename a <-> b on committed files, crash, recover, sync
+    {
+        let root = stage_root("swap-rename");
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let mut vol = UdfVolume::format_blank(dev, "J_B").unwrap();
+        vol.write_file("/a", b"AAA".to_vec()).unwrap();
+        vol.write_file("/b", b"BBB".to_vec()).unwrap();
+        let dev = {
+            let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+            ov.rename(ROOT_INO, "a", ROOT_INO, "tmp").unwrap();
+            ov.rename(ROOT_INO, "b", ROOT_INO, "a").unwrap();
+            ov.rename(ROOT_INO, "tmp", ROOT_INO, "b").unwrap();
+            ov.into_volume().into_device()
+        };
+        let mut ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
+        let a = ov2.resolve_path_ino("/a").unwrap();
+        let b = ov2.resolve_path_ino("/b").unwrap();
+        assert_eq!(ov2.read(a, 0, 10).unwrap(), b"BBB");
+        assert_eq!(ov2.read(b, 0, 10).unwrap(), b"AAA");
+        ov2.sync_to_disc().unwrap();
+        let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
+        assert_eq!(cold.read_file("/a").unwrap(), b"BBB");
+        assert_eq!(cold.read_file("/b").unwrap(), b"AAA");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Case C: Cross-disc fingerprint isolation (same label & capacity, formatted back-to-back)
+    {
+        let root = stage_root("fp-iso");
+        let d1 = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let v1 = UdfVolume::format_blank(d1, "BACKUP").unwrap();
+        {
+            let mut ov = OverlayFs::open_persistent(v1, &root).unwrap();
+            let f = ov.create(ROOT_INO, "secret_from_disc_A.txt").unwrap();
+            ov.write(f.ino, 0, b"disc A private data").unwrap();
+        }
+        let d2 = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let v2 = UdfVolume::format_blank(d2, "BACKUP").unwrap();
+        let ov2 = OverlayFs::open_persistent(v2, &root).unwrap();
+        assert!(ov2.resolve_path_ino("/secret_from_disc_A.txt").is_err());
+        assert!(!ov2.pending_summary().is_dirty());
+        drop(ov2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Case D: External VAT advancement mismatch skips stale journal AND preserves staging_dir
+    {
+        let root = stage_root("vat-mismatch");
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+        let mut vol = UdfVolume::format_blank(dev, "MISMATCH").unwrap();
+        vol.write_file("/base.txt", b"base".to_vec()).unwrap();
+        let (dev, stage_dir) = {
+            let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+            let sd = ov.staging_dir().to_path_buf();
+            let f = ov.create(ROOT_INO, "stale_pending.txt").unwrap();
+            ov.write(f.ino, 0, b"should not auto-apply").unwrap();
+            (ov.into_volume().into_device(), sd)
+        };
+        // Simulate disc modified externally (e.g. Windows) so VAT LBA advances
+        let mut ext_vol = UdfVolume::open(dev).unwrap();
+        ext_vol
+            .write_file("/from_windows.txt", b"win".to_vec())
+            .unwrap();
+        let dev_after_win = ext_vol.into_device();
+
+        {
+            let ov2 =
+                OverlayFs::open_persistent(UdfVolume::open(dev_after_win).unwrap(), &root).unwrap();
+            assert!(ov2.journal_mismatch());
+            assert_eq!(ov2.recovered_pending_count(), 0);
+            assert!(ov2.resolve_path_ino("/from_windows.txt").is_ok());
+            assert!(ov2.resolve_path_ino("/stale_pending.txt").is_err());
+        }
+        // Staging directory with archived mismatch manifest & staged file must still be preserved!
+        assert!(stage_dir.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Case E: Active-copy guard (open write handles + quiet window + drain race flag)
+    {
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 16_384);
+        let vol = UdfVolume::format_blank(dev, "ACTIVE_CP").unwrap();
+        let mut ov = OverlayFs::open(vol).unwrap();
+        assert!(!ov.is_actively_writing(Duration::from_secs(2)));
+        ov.inc_open_write_handles();
+        assert!(ov.is_actively_writing(Duration::ZERO));
+        ov.dec_open_write_handles();
+        assert!(!ov.is_actively_writing(Duration::ZERO));
+
+        ov.set_draining(true);
+        assert!(matches!(
+            ov.create(ROOT_INO, "raced.txt"),
+            Err(VfsError::ReadOnly)
+        ));
+        assert!(ov.take_drain_write_rejected());
+        assert!(!ov.take_drain_write_rejected());
+    }
+}
+
+#[test]
+fn deep_recovered_disc_mounts_read_only_in_overlay() {
+    use macudf_mmc::OpticalDevice;
+
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+    let mut vol = UdfVolume::format_blank(dev, "RO_RECOVER").unwrap();
+    vol.write_file("/safe.txt", b"safe data".to_vec()).unwrap();
+
+    let mut dev = vol.into_device();
+    let nwa = dev.nwa();
+    dev.write_sectors(nwa, &vec![0xAAu8; 300 * 2048]).unwrap();
+
+    let recovered = UdfVolume::open(dev).unwrap();
+    let mut ov = OverlayFs::open(recovered).unwrap();
+    assert!(ov.is_read_only());
+    let ino = ov.resolve_path_ino("/safe.txt").unwrap();
+    assert_eq!(ov.read(ino, 0, 100).unwrap(), b"safe data");
+    assert!(matches!(
+        ov.create(ROOT_INO, "blocked.txt"),
+        Err(VfsError::ReadOnly)
+    ));
+    assert!(matches!(ov.sync_to_disc(), Err(VfsError::ReadOnly)));
+}
+
+#[test]
+fn prepared_sync_panic_recovers_volume_and_faults_read_only() {
+    use macudf_mmc::{
+        BurnProgress, CloseFunction, DiscInfo, DriveConfiguration, InquiryData, MediaProfile,
+        OpticalDevice, Result as MmcResult, TrackInfo, WriteParameters,
+    };
+    use std::sync::Arc;
+
+    struct PanicOnWriteDevice {
+        inner: MockOpticalDevice,
+        arm_panic: bool,
+    }
+    impl OpticalDevice for PanicOnWriteDevice {
+        fn inquiry(&mut self) -> MmcResult<InquiryData> {
+            self.inner.inquiry()
+        }
+        fn test_unit_ready(&mut self) -> MmcResult<()> {
+            self.inner.test_unit_ready()
+        }
+        fn get_configuration(&mut self) -> MmcResult<DriveConfiguration> {
+            self.inner.get_configuration()
+        }
+        fn read_disc_info(&mut self) -> MmcResult<DiscInfo> {
+            self.inner.read_disc_info()
+        }
+        fn read_track_info(&mut self, t: u32) -> MmcResult<TrackInfo> {
+            self.inner.read_track_info(t)
+        }
+        fn read_capacity(&mut self) -> MmcResult<(u32, u32)> {
+            self.inner.read_capacity()
+        }
+        fn read_write_params(&mut self) -> MmcResult<WriteParameters> {
+            self.inner.read_write_params()
+        }
+        fn set_write_params_incremental(&mut self, m: MediaProfile) -> MmcResult<()> {
+            self.inner.set_write_params_incremental(m)
+        }
+        fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8]) -> MmcResult<()> {
+            self.inner.read_sectors(lba, count, buf)
+        }
+        fn write_sectors(&mut self, lba: u32, data: &[u8]) -> MmcResult<()> {
+            if self.arm_panic {
+                panic!("simulated mid-burn driver panic");
+            }
+            self.inner.write_sectors(lba, data)
+        }
+        fn synchronize_cache(&mut self) -> MmcResult<()> {
+            self.inner.synchronize_cache()
+        }
+        fn close_track_or_session(&mut self, f: CloseFunction, t: u16) -> MmcResult<()> {
+            self.inner.close_track_or_session(f, t)
+        }
+        fn prevent_medium_removal(&mut self, prevent: bool) -> MmcResult<()> {
+            self.inner.prevent_medium_removal(prevent)
+        }
+        fn eject(&mut self) -> MmcResult<()> {
+            self.inner.eject()
+        }
+        fn set_progress(&mut self, p: Option<Arc<BurnProgress>>) {
+            self.inner.set_progress(p)
+        }
+        fn progress(&self) -> Option<Arc<BurnProgress>> {
+            self.inner.progress()
+        }
+    }
+
+    let inner = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 16_384);
+    let dev = PanicOnWriteDevice {
+        inner,
+        arm_panic: false,
+    };
+    let mut vol = UdfVolume::format_blank(dev, "PANIC_TEST").unwrap();
+    vol.device().arm_panic = true;
+
+    let mut ov = OverlayFs::open(vol).unwrap();
+    let f = ov.create(ROOT_INO, "precious.txt").unwrap();
+    ov.write(f.ino, 0, b"never lose me").unwrap();
+
+    let prepared = ov.prepare_sync().unwrap().unwrap();
+    let completed = prepared.execute();
+    let err = ov.finish_sync(completed).unwrap_err();
+    assert!(matches!(err, VfsError::InvalidInput(_)));
+    assert!(!ov.is_sync_in_flight());
+    assert!(ov.is_read_only());
+    // Volume was restored cleanly and staged file remains readable!
+    assert_eq!(ov.read(f.ino, 0, 100).unwrap(), b"never lose me");
+    let staging = ov.staging_dir().to_path_buf();
+    let _vol_back = ov.into_volume();
+    assert!(staging.exists());
+    let _ = std::fs::remove_dir_all(&staging);
+}
+
+fn mutate_with_trash(ov: &mut OverlayFs<MockOpticalDevice>, rng: &mut Rng, tag: usize) {
+    const NAMES: [&str; 10] = [
+        "a", "b", "c", "中文", "x.txt", "d1", "d2", "big.bin", ".Trashes", "f",
+    ];
+    fn collect_all(
+        ov: &OverlayFs<MockOpticalDevice>,
+        ino: u64,
+        dirs: &mut Vec<u64>,
+        ents: &mut Vec<(u64, String, u64, VFileType)>,
+    ) {
+        dirs.push(ino);
+        for (c, name, a) in ov.readdir(ino).unwrap() {
+            ents.push((ino, name.clone(), c, a.kind));
+            if a.kind == VFileType::Directory {
+                collect_all(ov, c, dirs, ents);
+            }
+        }
+    }
+
+    let mut dirs = Vec::new();
+    let mut ents = Vec::new();
+    collect_all(ov, ROOT_INO, &mut dirs, &mut ents);
+
+    match rng.range(11) {
+        0 | 1 => {
+            let p = dirs[rng.range(dirs.len())];
+            if let Ok(a) = ov.create(p, NAMES[rng.range(NAMES.len())]) {
+                let len = if rng.range(3) == 0 {
+                    1800 + rng.range(6000)
+                } else {
+                    rng.range(300)
+                };
+                let data: Vec<u8> = (0..len).map(|i| (i + tag * 13) as u8).collect();
+                let _ = ov.write(a.ino, 0, &data);
+            }
+        }
+        2 => {
+            let p = dirs[rng.range(dirs.len())];
+            let _ = ov.mkdir(p, NAMES[rng.range(NAMES.len())]);
+        }
+        3 => {
+            let files: Vec<_> = ents
+                .iter()
+                .filter(|e| e.3 == VFileType::RegularFile)
+                .collect();
+            if !files.is_empty() {
+                let f = files[rng.range(files.len())];
+                if rng.range(2) == 0 {
+                    let _ = ov.truncate(f.2, rng.range(3000) as u64);
+                }
+                let _ = ov.write(
+                    f.2,
+                    rng.range(2500) as u64,
+                    &vec![tag as u8; rng.range(400) + 1],
+                );
+            }
+        }
+        4 | 5 | 6 => {
+            if !ents.is_empty() {
+                let (sp, sn, _, _) = ents[rng.range(ents.len())].clone();
+                let dp = dirs[rng.range(dirs.len())];
+                let _ = ov.rename(sp, &sn, dp, NAMES[rng.range(NAMES.len())]);
+            }
+        }
+        7 => {
+            let files: Vec<_> = ents
+                .iter()
+                .filter(|e| e.3 == VFileType::RegularFile)
+                .collect();
+            if !files.is_empty() {
+                let f = files[rng.range(files.len())];
+                let _ = ov.unlink(f.0, &f.1.clone());
+            }
+        }
+        8 => {
+            let ds: Vec<_> = ents
+                .iter()
+                .filter(|e| e.3 == VFileType::Directory)
+                .collect();
+            if !ds.is_empty() {
+                let d = ds[rng.range(ds.len())];
+                let _ = ov.rmdir(d.0, &d.1.clone());
+            }
+        }
+        9 => {
+            let p = dirs[rng.range(dirs.len())];
+            if let Ok(a) = ov.create(p, "._junk") {
+                let _ = ov.write(a.ino, 0, b"x");
+            }
+        }
+        _ => {
+            let p = dirs[rng.range(dirs.len())];
+            if let Ok(a) = ov.create(p, "f.sb-tmp") {
+                let _ = ov.write(a.ino, 0, &vec![tag as u8; rng.range(3000)]);
+                let _ = ov.rename(p, "f.sb-tmp", p, NAMES[rng.range(NAMES.len())]);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_concurrent_three_phase_and_trash_restore() {
+    #[cfg(debug_assertions)]
+    const SEEDS: u64 = 25;
+    #[cfg(not(debug_assertions))]
+    const SEEDS: u64 = 300;
+
+    for seed in 1..=SEEDS {
+        let media = if seed % 2 == 0 {
+            MockMediaKind::DvdR { ecc_pad: true }
+        } else {
+            MockMediaKind::CdR { linking_gap: true }
+        };
+        let dev = MockOpticalDevice::new_memory(media, 120_000);
+        let vol = UdfVolume::format_blank(dev, "FZ_CONC").unwrap();
+        let mut ov = OverlayFs::open(vol).unwrap();
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+
+        for round in 0..5 {
+            for s in 0..25 {
+                mutate_with_trash(&mut ov, &mut rng, round * 100 + s);
+            }
+            if let Some(p) = ov.prepare_sync().unwrap() {
+                for s in 0..10 {
+                    mutate_with_trash(&mut ov, &mut rng, 5000 + round * 100 + s);
+                }
+                let done = p.execute();
+                ov.finish_sync(done).unwrap();
+            }
+            let expected = read_overlay_tree(&mut ov, ROOT_INO);
+            ov.sync_to_disc().unwrap();
+            assert!(!ov.pending_summary().is_dirty());
+
+            let dev = ov.into_volume().into_device();
+            let mut cold = UdfVolume::open(dev).unwrap();
+            let actual = read_cold_tree(&mut cold, "/");
+            assert_eq!(
+                actual, expected,
+                "concurrent 3-phase mismatch on seed={seed} round={round}"
+            );
+            ov = OverlayFs::open(cold).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fuzz_crash_journal_recovery_and_post_recovery_burn() {
+    #[cfg(debug_assertions)]
+    const SEEDS: u64 = 40;
+    #[cfg(not(debug_assertions))]
+    const SEEDS: u64 = 200;
+
+    for seed in 1..=SEEDS {
+        let root = std::env::temp_dir().join(format!("macudf-fzj-{}-{seed}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 60_000);
+        let mut vol = UdfVolume::format_blank(dev, "FZJ").unwrap();
+        vol.mkdir("/d1").unwrap();
+        vol.write_file("/a", b"AAAA".to_vec()).unwrap();
+        vol.write_file("/b", vec![9u8; 5000]).unwrap();
+        vol.write_file("/d1/x.txt", b"xx".to_vec()).unwrap();
+
+        let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
+        let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+        for s in 0..30 {
+            mutate_with_trash(&mut ov, &mut rng, s);
+        }
+        let before = read_overlay_tree(&mut ov, ROOT_INO);
+        let dev = ov.into_volume().into_device();
+
+        let mut ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
+        let after = read_overlay_tree(&mut ov2, ROOT_INO);
+        assert_eq!(after, before, "crash-recovery mismatch on seed={seed}");
+
+        // Also verify burning the recovered tree produces exact cold UDF output!
+        if seed % 5 == 0 {
+            ov2.sync_to_disc().unwrap();
+            let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
+            assert_eq!(
+                read_cold_tree(&mut cold, "/"),
+                before,
+                "post-recovery cold burn mismatch on seed={seed}"
+            );
+        } else {
+            drop(ov2);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn bulk_persistent_staging_avoids_quadratic_journal_rewrites() {
+    #[cfg(debug_assertions)]
+    const N: usize = 600;
+    #[cfg(not(debug_assertions))]
+    const N: usize = 3000;
+
+    let root = std::env::temp_dir().join(format!("macudf-bulk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::DvdR { ecc_pad: true }, 1_000_000);
+    let vol = UdfVolume::format_blank(dev, "BULK_PERF").unwrap();
+    let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+    let d = ov.mkdir(ROOT_INO, "photos").unwrap();
+
+    for i in 0..N {
+        let f = ov.create(d.ino, &format!("IMG_{i:05}.jpg")).unwrap();
+        ov.write(f.ino, 0, &[7u8; 256]).unwrap();
+    }
+    assert_eq!(ov.pending_summary().added_files.len(), N);
+
+    // Drop triggers final atomic v2 snapshot flush; reopen recovers all N files intact!
+    let dev = ov.into_volume().into_device();
+    let ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
+    assert_eq!(ov2.pending_summary().added_files.len(), N);
+    drop(ov2);
+    let _ = std::fs::remove_dir_all(&root);
+}

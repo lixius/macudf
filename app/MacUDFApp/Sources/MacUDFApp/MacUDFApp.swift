@@ -731,6 +731,34 @@ struct MountedDiscSection: View {
                 }
             }
 
+            if active.driveDisconnected == true {
+                CardContainer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "cable.connector.slash")
+                                .foregroundStyle(.red)
+                            Text("外置光驱已断开连接")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                        }
+                        Text("可重新插回光驱继续同步，或直接强制卸载（未刻录的暂存文件会安全保留在本机目录中）。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button {
+                            controller.unmount(closeSession: false, eject: false, syncFirst: false)
+                        } label: {
+                            Label("跳过同步并强制卸载（保留本机暂存）", systemImage: "eject.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .controlSize(.small)
+                        .disabled(controller.isBusy)
+                    }
+                }
+            }
+
             // Eject Controls
             HStack(spacing: 8) {
                 Button {
@@ -762,6 +790,15 @@ struct MountedDiscSection: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 Spacer()
+                if controller.errorBanner != nil && active.driveDisconnected != true {
+                    Button("跳过同步强制卸载") {
+                        controller.unmount(closeSession: false, eject: false, syncFirst: false)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .help("不写入光盘直接卸载，本机暂存文件仍将保留")
+                }
             }
         }
     }

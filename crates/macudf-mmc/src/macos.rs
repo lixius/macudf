@@ -19,6 +19,7 @@ mod imp {
         product: [c_char; 64],
         revision: [c_char; 32],
         bsd_name: [c_char; 64],
+        volume_kind: [c_char; 32],
         has_media: i32,
         is_mounted: i32,
         exclusive_available: i32,
@@ -137,6 +138,7 @@ mod imp {
                 product: [0; 64],
                 revision: [0; 32],
                 bsd_name: [0; 64],
+                volume_kind: [0; 32],
                 has_media: 0,
                 is_mounted: 0,
                 exclusive_available: 0,
@@ -154,12 +156,14 @@ mod imp {
         let mut out = Vec::with_capacity(n);
         for item in &raw[..n] {
             let bsd = c_buf_to_string(&item.bsd_name);
+            let vkind = c_buf_to_string(&item.volume_kind);
             out.push(SystemDriveInfo {
                 registry_entry_id: item.registry_entry_id,
                 vendor: c_buf_to_string(&item.vendor),
                 product: c_buf_to_string(&item.product),
                 revision: c_buf_to_string(&item.revision),
                 bsd_name: if bsd.is_empty() { None } else { Some(bsd) },
+                volume_kind: if vkind.is_empty() { None } else { Some(vkind) },
                 has_media: item.has_media != 0,
                 is_mounted: item.is_mounted != 0,
                 exclusive_available: item.exclusive_available != 0,

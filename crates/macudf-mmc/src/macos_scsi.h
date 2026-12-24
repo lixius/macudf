@@ -14,6 +14,7 @@ typedef struct MacOpticalDriveInfo {
     char product[64];
     char revision[32];
     char bsd_name[64];
+    char volume_kind[32];
     int32_t has_media;
     int32_t is_mounted;
     int32_t exclusive_available;

@@ -236,3 +236,54 @@ fn range_read_matches_exact_slices_across_sector_and_chunk_boundaries() {
         assert_eq!(got, expected, "mismatch at off={off}, len={len}");
     }
 }
+
+#[test]
+fn deep_vat_scan_ignores_vat_sector_inside_file_payload() {
+    use macudf_mmc::OpticalDevice;
+
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 16_384);
+    let mut vol = UdfVolume::format_blank(dev, "DEEP_PAYLOAD").unwrap();
+    vol.write_file("/real.txt", b"real".to_vec()).unwrap();
+    let old_vat_lba = vol.info().unwrap().vat_icb_lba.unwrap();
+    let old_vat_sector = vol.device().read_sector(old_vat_lba).unwrap();
+
+    // Burn a file payload containing a verbatim copy of the older VAT sector, then burn /later.txt
+    let mut image = vec![0x11u8; 40 * 2048];
+    image[20 * 2048..21 * 2048].copy_from_slice(&old_vat_sector);
+    vol.write_file("/backup.img", image).unwrap();
+    vol.write_file("/later.txt", b"later".to_vec()).unwrap();
+
+    // Simulate an interrupted burn (> 128 sectors) whose raw payload ALSO contains the old VAT sector
+    let mut dev = vol.into_device();
+    let nwa = dev.nwa();
+    let mut junk = vec![0x22u8; 300 * 2048];
+    junk[150 * 2048..151 * 2048].copy_from_slice(&old_vat_sector);
+    dev.write_sectors(nwa, &junk).unwrap();
+
+    let mut recovered = UdfVolume::open(dev).expect("deep VAT recovery must succeed");
+    assert!(recovered.info().unwrap().recovered_from_interrupted_burn);
+    let names: Vec<String> = recovered
+        .list_dir("/", false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(
+        names.contains(&"later.txt".to_string()),
+        "deep scan must ignore stale VAT embedded in file payload (got {names:?})"
+    );
+    assert_eq!(recovered.read_file("/later.txt").unwrap(), b"later");
+}
+
+#[test]
+fn two_discs_formatted_with_identical_label_have_distinct_fingerprints() {
+    let d1 = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+    let v1 = UdfVolume::format_blank(d1, "BACKUP").unwrap();
+    let d2 = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+    let v2 = UdfVolume::format_blank(d2, "BACKUP").unwrap();
+    assert_ne!(
+        v1.volume_fingerprint(),
+        v2.volume_fingerprint(),
+        "two separately formatted discs must never collide on staging fingerprint"
+    );
+}

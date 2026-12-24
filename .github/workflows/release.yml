@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -28,10 +30,22 @@ jobs:
           VER="${MACUDF_VERSION#v}"
           MACUDF_VERSION="$VER" ./scripts/build_dmg.sh
 
+      - name: Prepare release notes from tag annotation
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}")"
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > /tmp/release_notes.md
+          else
+            printf 'MacUDF %s\n' "$TAG" > /tmp/release_notes.md
+          fi
+
       - name: Upload GitHub Release assets
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: MacUDF ${{ github.ref_name }}
+          body_path: /tmp/release_notes.md
+          generate_release_notes: false
           files: |
             dist/*.dmg
             dist/*.dmg.sha256
