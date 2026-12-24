@@ -213,7 +213,14 @@ impl<D: OpticalDevice> UdfVolume<D> {
             &root_fid_bytes,
         );
 
-        // P_rel = 2: Initial VAT ICB (maps V=0 -> P=0, V=1 -> P=1)
+        // Initial VAT ICB (maps V=0 -> P=0, V=1 -> P=1).
+        // On DVD-R/DVD+R (16-sector ECC blocks), pad with zero sectors BEFORE the VAT ICB so the
+        // entire burst is a multiple of 16 sectors (288 sectors = 18 ECC blocks) AND the VAT ICB
+        // lands on the exact final sector (LBA 287) with zero trailing padding after it!
+        let vat_rel_lbn: u32 = if cfg.current_profile.is_dvd() { 15 } else { 2 };
+        let total_init_sectors = (PARTITION_START + vat_rel_lbn + 1) as usize;
+        sectors.resize(total_init_sectors, [0u8; SECTOR_SIZE]);
+
         let vat = ParsedVat {
             is_udf201: true,
             volume_label: volume_label.to_string(),
@@ -225,9 +232,9 @@ impl<D: OpticalDevice> UdfVolume<D> {
             max_write_rev: UDF_REV_201,
             entries: vec![0, 1],
         };
-        let (vat_secs, vat_lbn) = build_vat_sectors(&vat, 2, tag_serial, ts);
+        let (vat_secs, vat_lbn) = build_vat_sectors(&vat, vat_rel_lbn, tag_serial, ts);
         assert_eq!(vat_secs.len(), 1);
-        sectors[(PARTITION_START + 2) as usize] = vat_secs[0];
+        sectors[(PARTITION_START + vat_rel_lbn) as usize] = vat_secs[0];
 
         // Flatten and burn sequentially starting at LBA 0
         let mut flat = Vec::with_capacity(sectors.len() * SECTOR_SIZE);
@@ -1198,6 +1205,25 @@ impl<D: OpticalDevice> UdfVolume<D> {
 
             out_sectors.push(efe_sec);
             new_vat.entries[dir_v as usize] = efe_phys_lbn;
+        }
+
+        // On DVD media (16-sector ECC blocks), pad with zero sectors BEFORE the VAT so the
+        // transaction ends on an exact 16-sector ECC block boundary AND the VAT ICB lands on the
+        // very last recorded sector (ensuring instant recognition by Windows udfs.sys & macOS mount_udf).
+        if cfg.current_profile.is_dvd() {
+            let vat_payload_len = 152 + new_vat.entries.len() * 4;
+            let vat_sec_count = if vat_payload_len <= SECTOR_SIZE - 176 {
+                1usize
+            } else {
+                vat_payload_len.div_ceil(SECTOR_SIZE) + 1
+            };
+            let end_lba = nwa_abs as usize + out_sectors.len() + vat_sec_count;
+            let rem = end_lba % 16;
+            if rem != 0 {
+                let pad = 16 - rem;
+                out_sectors.resize(out_sectors.len() + pad, [0u8; SECTOR_SIZE]);
+                cur_phys_lbn += pad as u32;
+            }
         }
 
         // Finally emit the new VAT (data sectors if multi-sector + final VAT ICB sector at the tail!)

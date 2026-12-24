@@ -310,8 +310,8 @@ pub fn build_incremental_write_params_payload_opts(
     }
     // Byte 8: Session Format = 0x00 (CD-DA / CD-ROM / DVD)
     page[8] = 0x00;
-    // Bytes 10..14: Packet Size = 0 (variable packet) or 16 for DVD
-    let pkt_size: u32 = if media.is_dvd() { 16 } else { 0 };
+    // Bytes 10..14: Packet Size = 0 (variable packet) or 16 for DVD when link_size is enabled
+    let pkt_size: u32 = if media.is_dvd() && enable_link_size { 16 } else { 0 };
     page[10..14].copy_from_slice(&pkt_size.to_be_bytes());
 
     let mut payload = vec![0u8; 8 + page.len()];
