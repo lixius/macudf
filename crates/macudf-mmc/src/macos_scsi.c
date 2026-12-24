@@ -483,14 +483,20 @@ void macudf_close_drive(MacScsiHandle *handle) {
     free(handle);
 }
 
-/* --- DiskArbitration optical auto-mount blocker --- */
+/* --- Selective DiskArbitration optical auto-mount blocker --- */
+
+#define MACUDF_MAX_ALLOWED_BSD 16
 
 struct MacMountBlocker {
     pthread_t thread;
+    pthread_mutex_t lock;
     DAApprovalSessionRef session;
     CFRunLoopRef run_loop;
     volatile int ready;
     volatile int stop;
+    volatile int enabled;
+    char allowed_bsd[MACUDF_MAX_ALLOWED_BSD][64];
+    int allowed_count;
 };
 
 static int is_optical_media_tree(io_service_t media) {
@@ -527,8 +533,52 @@ static int is_optical_media_tree(io_service_t media) {
     return found;
 }
 
+/* Returns 1 if macOS DiskArbitration identified a non-UDF filesystem (Audio CD, ISO-9660, HFS, etc.)
+ * that MacUDF does not manage and should immediately hand straight through to macOS! */
+static int is_non_udf_volume_kind(DADiskRef disk) {
+    CFDictionaryRef desc = DADiskCopyDescription(disk);
+    if (!desc) return 0;
+    int non_udf = 0;
+    CFTypeRef kind_ref = CFDictionaryGetValue(desc, kDADiskDescriptionVolumeKindKey);
+    if (kind_ref && CFGetTypeID(kind_ref) == CFStringGetTypeID()) {
+        char kind[64];
+        copy_cfstring_trimmed(kind_ref, kind, sizeof(kind));
+        if (kind[0] != '\0' && strcasecmp(kind, "udf") != 0) {
+            non_udf = 1;
+        }
+    }
+    CFRelease(desc);
+    return non_udf;
+}
+
+static int is_bsd_allowlisted(MacMountBlocker *b, const char *bsd) {
+    if (!b || !bsd || bsd[0] == '\0') return 0;
+    int allowed = 0;
+    pthread_mutex_lock(&b->lock);
+    for (int i = 0; i < b->allowed_count; i++) {
+        size_t len = strlen(b->allowed_bsd[i]);
+        if (len > 0 && strncmp(bsd, b->allowed_bsd[i], len) == 0 &&
+            (bsd[len] == '\0' || bsd[len] == 's')) {
+            allowed = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&b->lock);
+    return allowed;
+}
+
 static DADissenterRef optical_mount_approval_cb(DADiskRef disk, void *context) {
-    (void)context;
+    MacMountBlocker *b = (MacMountBlocker *)context;
+    if (!b || !b->enabled) {
+        return NULL;
+    }
+    const char *bsd = DADiskGetBSDName(disk);
+    if (bsd && is_bsd_allowlisted(b, bsd)) {
+        return NULL;
+    }
+    if (is_non_udf_volume_kind(disk)) {
+        return NULL;
+    }
     io_service_t media = DADiskCopyIOMedia(disk);
     int is_opt = is_optical_media_tree(media);
     if (media != IO_OBJECT_NULL) {
@@ -572,7 +622,10 @@ static void *mount_blocker_thread(void *arg) {
 MacMountBlocker *macudf_start_optical_mount_blocker(void) {
     MacMountBlocker *b = (MacMountBlocker *)calloc(1, sizeof(MacMountBlocker));
     if (!b) return NULL;
+    pthread_mutex_init(&b->lock, NULL);
+    b->enabled = 1;
     if (pthread_create(&b->thread, NULL, mount_blocker_thread, b) != 0) {
+        pthread_mutex_destroy(&b->lock);
         free(b);
         return NULL;
     }
@@ -582,6 +635,50 @@ MacMountBlocker *macudf_start_optical_mount_blocker(void) {
     return b;
 }
 
+void macudf_blocker_set_enabled(MacMountBlocker *blocker, int32_t enabled) {
+    if (!blocker) return;
+    blocker->enabled = enabled ? 1 : 0;
+}
+
+void macudf_blocker_clear_allowlist(MacMountBlocker *blocker) {
+    if (!blocker) return;
+    pthread_mutex_lock(&blocker->lock);
+    blocker->allowed_count = 0;
+    pthread_mutex_unlock(&blocker->lock);
+}
+
+int32_t macudf_blocker_allow_and_mount_bsd(MacMountBlocker *blocker, const char *bsd_name) {
+    if (!blocker || !bsd_name || bsd_name[0] == '\0') return -1;
+
+    pthread_mutex_lock(&blocker->lock);
+    int exists = 0;
+    for (int i = 0; i < blocker->allowed_count; i++) {
+        if (strcmp(blocker->allowed_bsd[i], bsd_name) == 0) {
+            exists = 1;
+            break;
+        }
+    }
+    if (!exists) {
+        int slot = blocker->allowed_count < MACUDF_MAX_ALLOWED_BSD
+            ? blocker->allowed_count++
+            : (MACUDF_MAX_ALLOWED_BSD - 1);
+        snprintf(blocker->allowed_bsd[slot], sizeof(blocker->allowed_bsd[slot]), "%s", bsd_name);
+    }
+    pthread_mutex_unlock(&blocker->lock);
+
+    DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+    if (!session) return -2;
+    DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd_name);
+    if (!disk) {
+        CFRelease(session);
+        return -3;
+    }
+    DADiskMount(disk, NULL, kDADiskMountOptionWhole, NULL, NULL);
+    CFRelease(disk);
+    CFRelease(session);
+    return 0;
+}
+
 void macudf_stop_optical_mount_blocker(MacMountBlocker *blocker) {
     if (!blocker) return;
     blocker->stop = 1;
@@ -589,5 +686,6 @@ void macudf_stop_optical_mount_blocker(MacMountBlocker *blocker) {
         CFRunLoopStop(blocker->run_loop);
     }
     pthread_join(blocker->thread, NULL);
+    pthread_mutex_destroy(&blocker->lock);
     free(blocker);
 }

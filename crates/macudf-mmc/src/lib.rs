@@ -5,7 +5,9 @@ pub mod macos;
 pub mod mock;
 pub mod types;
 
-pub use device::{BurnProgress, MmcDrive, OpticalDevice, ScsiResponse, ScsiTransport};
+pub use device::{
+    BurnProgress, MAX_TRANSFER_SECTORS, MmcDrive, OpticalDevice, ScsiResponse, ScsiTransport,
+};
 pub use error::{MmcError, Result, SenseData};
 pub use mock::{MockMediaKind, MockOpticalDevice};
 pub use types::*;

@@ -235,7 +235,9 @@ unsafe extern "C" fn cb_getattr<D: OpticalDevice + Send + 'static>(
         return -22;
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let guard = c.fs.lock().unwrap();
+    let Ok(guard) = c.fs.lock() else {
+        return -5; // EIO on poisoned lock (never panic across extern "C")
+    };
     match guard.lookup_path(p) {
         Ok(attr) => {
             fill_stat(&attr, unsafe { &mut *out_st });
@@ -256,7 +258,9 @@ unsafe extern "C" fn cb_readdir<D: OpticalDevice + Send + 'static>(
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
     let entries = {
-        let guard = c.fs.lock().unwrap();
+        let Ok(guard) = c.fs.lock() else {
+            return -5;
+        };
         let ino = match guard.resolve_path_ino(p) {
             Ok(i) => i,
             Err(e) => return -e.to_errno(),
@@ -302,7 +306,9 @@ unsafe extern "C" fn cb_read<D: OpticalDevice + Send + 'static>(
         return -22;
     }
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let ino = match guard.resolve_path_ino(p) {
         Ok(i) => i,
         Err(e) => return -e.to_errno(),
@@ -338,7 +344,9 @@ unsafe extern "C" fn cb_write<D: OpticalDevice + Send + 'static>(
         unsafe { std::slice::from_raw_parts(buf, size) }
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let ino = match guard.resolve_path_ino(p) {
         Ok(i) => i,
         Err(e) => return -e.to_errno(),
@@ -358,7 +366,9 @@ unsafe extern "C" fn cb_create<D: OpticalDevice + Send + 'static>(
         return -22;
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let (parent, name) = match guard.resolve_parent_and_name(p) {
         Ok(v) => v,
         Err(e) => return -e.to_errno(),
@@ -378,7 +388,9 @@ unsafe extern "C" fn cb_mkdir<D: OpticalDevice + Send + 'static>(
         return -22;
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let (parent, name) = match guard.resolve_parent_and_name(p) {
         Ok(v) => v,
         Err(e) => return -e.to_errno(),
@@ -397,7 +409,9 @@ unsafe extern "C" fn cb_unlink<D: OpticalDevice + Send + 'static>(
         return -22;
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let (parent, name) = match guard.resolve_parent_and_name(p) {
         Ok(v) => v,
         Err(e) => return -e.to_errno(),
@@ -416,7 +430,9 @@ unsafe extern "C" fn cb_rmdir<D: OpticalDevice + Send + 'static>(
         return -22;
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let (parent, name) = match guard.resolve_parent_and_name(p) {
         Ok(v) => v,
         Err(e) => return -e.to_errno(),
@@ -436,7 +452,9 @@ unsafe extern "C" fn cb_rename<D: OpticalDevice + Send + 'static>(
         return -22;
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let (sp, sn) = match guard.resolve_parent_and_name(src) {
         Ok(v) => v,
         Err(e) => return -e.to_errno(),
@@ -463,7 +481,9 @@ unsafe extern "C" fn cb_truncate<D: OpticalDevice + Send + 'static>(
         return -22;
     }
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let ino = match guard.resolve_path_ino(p) {
         Ok(i) => i,
         Err(e) => return -e.to_errno(),
@@ -483,7 +503,9 @@ unsafe extern "C" fn cb_utimens<D: OpticalDevice + Send + 'static>(
         return -22;
     };
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let mut guard = c.fs.lock().unwrap();
+    let Ok(mut guard) = c.fs.lock() else {
+        return -5;
+    };
     let ino = match guard.resolve_path_ino(p) {
         Ok(i) => i,
         Err(e) => return -e.to_errno(),
@@ -499,7 +521,9 @@ unsafe extern "C" fn cb_statfs<D: OpticalDevice + Send + 'static>(
     out_sf: *mut MacUdfStatFs,
 ) -> c_int {
     let c = unsafe { &*(ctx as *const FuseContext<D>) };
-    let guard = c.fs.lock().unwrap();
+    let Ok(guard) = c.fs.lock() else {
+        return -5;
+    };
     let sf = guard.statfs();
     fill_statfs(&sf, unsafe { &mut *out_sf });
     0

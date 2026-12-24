@@ -29,8 +29,7 @@ const GARBAGE_ARGS: u32 = 4;
 const PROG_NFS: u32 = 100_003;
 const PROG_MOUNT: u32 = 100_005;
 
-const FH_MAGIC: &[u8; 8] = b"MACUDFFH";
-const WRITE_VERF: [u8; 8] = *b"MUDFV001";
+const WRITE_VERF: [u8; 8] = *b"MUDFV002";
 
 // NFSv3 status codes
 const NFS3_OK: u32 = 0;
@@ -46,6 +45,42 @@ const NFS3ERR_ROFS: u32 = 30;
 const NFS3ERR_NAMETOOLONG: u32 = 63;
 const NFS3ERR_NOTEMPTY: u32 = 66;
 const NFS3ERR_STALE: u32 = 70;
+const NFS3ERR_JUKEBOX: u32 = 10008;
+
+/// Per-mount security state: random 64-bit file-handle secret + optional one-shot export token.
+/// Keeps non-root macOS `/sbin/mount_nfs` working cleanly while blocking unauthorized local
+/// loopback clients from guessing file handles or calling `MNT` after the kernel mount completes.
+struct NfsAuthState {
+    fh_secret: [u8; 8],
+    export_path: Option<String>,
+    one_shot_mnt: bool,
+    mnt_consumed: AtomicBool,
+}
+
+fn random_bytes_16() -> [u8; 16] {
+    let mut out = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut out).is_ok() {
+            return out;
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let mixed = nanos ^ (pid << 64) ^ 0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C834;
+    out.copy_from_slice(&mixed.to_le_bytes());
+    out
+}
+
+fn hex_encode_8(bytes: &[u8; 8]) -> String {
+    let mut s = String::with_capacity(16);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
 
 fn vfs_err_to_nfs3(e: &VfsError) -> u32 {
     match e {
@@ -59,6 +94,7 @@ fn vfs_err_to_nfs3(e: &VfsError) -> u32 {
         VfsError::PermissionDenied => NFS3ERR_ACCES,
         VfsError::ReadOnly => NFS3ERR_ROFS,
         VfsError::NoSpace => NFS3ERR_NOSPC,
+        VfsError::Busy => NFS3ERR_JUKEBOX,
         VfsError::Io(_) | VfsError::Udf(_) => NFS3ERR_IO,
     }
 }
@@ -107,9 +143,9 @@ impl<'a> XdrReader<'a> {
         Some(String::from_utf8_lossy(bytes).into_owned())
     }
 
-    fn read_fh(&mut self) -> Option<u64> {
+    fn read_fh(&mut self, fh_secret: &[u8; 8]) -> Option<u64> {
         let bytes = self.read_opaque()?;
-        if bytes.len() != 16 || &bytes[0..8] != FH_MAGIC {
+        if bytes.len() != 16 || &bytes[0..8] != fh_secret {
             return None;
         }
         Some(u64::from_be_bytes(bytes[8..16].try_into().ok()?))
@@ -170,9 +206,9 @@ impl XdrWriter {
         }
     }
 
-    fn write_fh(&mut self, ino: u64) {
+    fn write_fh(&mut self, fh_secret: &[u8; 8], ino: u64) {
         let mut fh = [0u8; 16];
-        fh[0..8].copy_from_slice(FH_MAGIC);
+        fh[0..8].copy_from_slice(fh_secret);
         fh[8..16].copy_from_slice(&ino.to_be_bytes());
         self.write_opaque(&fh);
     }
@@ -328,25 +364,39 @@ fn write_rpc_reply_header(w: &mut XdrWriter, xid: u32, accept_stat: u32) {
     w.write_u32(accept_stat);
 }
 
-fn handle_mount_proc(proc_num: u32, r: &mut XdrReader<'_>, w: &mut XdrWriter) {
+fn handle_mount_proc(proc_num: u32, r: &mut XdrReader<'_>, w: &mut XdrWriter, auth: &NfsAuthState) {
     match proc_num {
         0 => {} // NULL
         1 => {
             // MNT
-            let _dirpath = r.read_string();
+            let dirpath = r.read_string().unwrap_or_default();
+            if let Some(ref expected) = auth.export_path {
+                if dirpath != *expected {
+                    w.write_u32(NFS3ERR_ACCES);
+                    return;
+                }
+            }
+            if auth.one_shot_mnt && auth.mnt_consumed.swap(true, Ordering::SeqCst) {
+                w.write_u32(NFS3ERR_ACCES);
+                return;
+            }
             w.write_u32(NFS3_OK); // MNT3_OK
-            w.write_fh(ROOT_INO);
+            w.write_fh(&auth.fh_secret, ROOT_INO);
             w.write_u32(2); // auth_flavors count: AUTH_NONE (0), AUTH_SYS (1)
             w.write_u32(0);
             w.write_u32(1);
         }
         3 | 4 => {} // UMNT / UMNTALL
         5 => {
-            // EXPORT
-            w.write_bool(true);
-            w.write_opaque(b"/");
-            w.write_bool(false); // no group restrictions
-            w.write_bool(false); // end of list
+            // EXPORT: never disclose secret export path tokens
+            if auth.export_path.is_some() {
+                w.write_bool(false);
+            } else {
+                w.write_bool(true);
+                w.write_opaque(b"/");
+                w.write_bool(false); // no group restrictions
+                w.write_bool(false); // end of list
+            }
         }
         _ => {}
     }
@@ -365,16 +415,20 @@ fn handle_nfs_proc<D: OpticalDevice>(
     w: &mut XdrWriter,
     uid: u32,
     gid: u32,
+    fh_secret: &[u8; 8],
 ) -> NfsProcOutcome {
     match proc_num {
         0 => NfsProcOutcome::Ok, // NULL
         1 => {
             // GETATTR
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 return NfsProcOutcome::Ok;
             };
-            let guard = fs.lock().unwrap();
+            let Ok(guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                return NfsProcOutcome::Ok;
+            };
             match guard.getattr(ino) {
                 Ok(attr) => {
                     w.write_u32(NFS3_OK);
@@ -386,7 +440,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         2 => {
             // SETATTR
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -399,7 +453,11 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 let _ = r.read_u32();
                 let _ = r.read_u32();
             }
-            let mut guard = fs.lock().unwrap();
+            let Ok(mut guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_wcc_data(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             match guard.setattr(ino, size, mtime) {
                 Ok(attr) => {
                     w.write_u32(NFS3_OK);
@@ -415,7 +473,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         3 => {
             // LOOKUP
-            let Some(dir_ino) = r.read_fh() else {
+            let Some(dir_ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -423,12 +481,16 @@ fn handle_nfs_proc<D: OpticalDevice>(
             let Some(name) = r.read_string() else {
                 return NfsProcOutcome::GarbageArgs;
             };
-            let guard = fs.lock().unwrap();
+            let Ok(guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_post_op_attr(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             let dir_attr = guard.getattr(dir_ino).ok();
             match guard.lookup(dir_ino, &name) {
                 Ok(attr) => {
                     w.write_u32(NFS3_OK);
-                    w.write_fh(attr.ino);
+                    w.write_fh(fh_secret, attr.ino);
                     w.write_post_op_attr(Some(&attr), uid, gid);
                     w.write_post_op_attr(dir_attr.as_ref(), uid, gid);
                 }
@@ -441,13 +503,17 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         4 => {
             // ACCESS
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
                 return NfsProcOutcome::Ok;
             };
             let req = r.read_u32().unwrap_or(0x3F);
-            let guard = fs.lock().unwrap();
+            let Ok(guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_post_op_attr(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             match guard.getattr(ino) {
                 Ok(attr) => {
                     let allowed = if guard.is_read_only() || guard.is_draining() {
@@ -468,7 +534,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         6 => {
             // READ
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -479,7 +545,11 @@ fn handle_nfs_proc<D: OpticalDevice>(
             let Some(count) = r.read_u32() else {
                 return NfsProcOutcome::GarbageArgs;
             };
-            let mut guard = fs.lock().unwrap();
+            let Ok(mut guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_post_op_attr(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             match guard.read(ino, offset, (count as usize).min(1024 * 1024)) {
                 Ok(bytes) => {
                     let attr = guard.getattr(ino).ok();
@@ -501,7 +571,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         7 => {
             // WRITE
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -518,7 +588,11 @@ fn handle_nfs_proc<D: OpticalDevice>(
             let Some(data) = r.read_opaque() else {
                 return NfsProcOutcome::GarbageArgs;
             };
-            let mut guard = fs.lock().unwrap();
+            let Ok(mut guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_wcc_data(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             match guard.write(ino, offset, data) {
                 Ok(written) => {
                     let post = guard.getattr(ino).ok();
@@ -538,7 +612,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         8 => {
             // CREATE
-            let Some(dir_ino) = r.read_fh() else {
+            let Some(dir_ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -562,7 +636,11 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 return NfsProcOutcome::GarbageArgs;
             };
 
-            let mut guard = fs.lock().unwrap();
+            let Ok(mut guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_wcc_data(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             let res = match guard.create(dir_ino, &name) {
                 Ok(attr) => Ok(attr),
                 Err(VfsError::AlreadyExists) if mode == 0 => {
@@ -581,7 +659,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
                     let dir_post = guard.getattr(dir_ino).ok();
                     w.write_u32(NFS3_OK);
                     w.write_bool(true);
-                    w.write_fh(attr.ino);
+                    w.write_fh(fh_secret, attr.ino);
                     w.write_post_op_attr(Some(&attr), uid, gid);
                     w.write_wcc_data(dir_post.as_ref(), uid, gid);
                 }
@@ -595,7 +673,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         9 => {
             // MKDIR
-            let Some(dir_ino) = r.read_fh() else {
+            let Some(dir_ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -604,13 +682,17 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 return NfsProcOutcome::GarbageArgs;
             };
             let _ = parse_sattr3(r);
-            let mut guard = fs.lock().unwrap();
+            let Ok(mut guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_wcc_data(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             match guard.mkdir(dir_ino, &name) {
                 Ok(attr) => {
                     let dir_post = guard.getattr(dir_ino).ok();
                     w.write_u32(NFS3_OK);
                     w.write_bool(true);
-                    w.write_fh(attr.ino);
+                    w.write_fh(fh_secret, attr.ino);
                     w.write_post_op_attr(Some(&attr), uid, gid);
                     w.write_wcc_data(dir_post.as_ref(), uid, gid);
                 }
@@ -624,7 +706,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         12 => {
             // REMOVE
-            let Some(dir_ino) = r.read_fh() else {
+            let Some(dir_ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -632,7 +714,11 @@ fn handle_nfs_proc<D: OpticalDevice>(
             let Some(name) = r.read_string() else {
                 return NfsProcOutcome::GarbageArgs;
             };
-            let mut guard = fs.lock().unwrap();
+            let Ok(mut guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_wcc_data(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             match guard.unlink(dir_ino, &name) {
                 Ok(()) => {
                     let dir_post = guard.getattr(dir_ino).ok();
@@ -649,7 +735,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         13 => {
             // RMDIR
-            let Some(dir_ino) = r.read_fh() else {
+            let Some(dir_ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -657,7 +743,11 @@ fn handle_nfs_proc<D: OpticalDevice>(
             let Some(name) = r.read_string() else {
                 return NfsProcOutcome::GarbageArgs;
             };
-            let mut guard = fs.lock().unwrap();
+            let Ok(mut guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_wcc_data(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             match guard.rmdir(dir_ino, &name) {
                 Ok(()) => {
                     let dir_post = guard.getattr(dir_ino).ok();
@@ -674,7 +764,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         14 => {
             // RENAME
-            let Some(from_dir) = r.read_fh() else {
+            let Some(from_dir) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 w.write_wcc_data(None, uid, gid);
@@ -683,7 +773,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
             let Some(from_name) = r.read_string() else {
                 return NfsProcOutcome::GarbageArgs;
             };
-            let Some(to_dir) = r.read_fh() else {
+            let Some(to_dir) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 w.write_wcc_data(None, uid, gid);
@@ -692,7 +782,12 @@ fn handle_nfs_proc<D: OpticalDevice>(
             let Some(to_name) = r.read_string() else {
                 return NfsProcOutcome::GarbageArgs;
             };
-            let mut guard = fs.lock().unwrap();
+            let Ok(mut guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_wcc_data(None, uid, gid);
+                w.write_wcc_data(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             let rc = guard.rename(from_dir, &from_name, to_dir, &to_name);
             let from_post = guard.getattr(from_dir).ok();
             let to_post = guard.getattr(to_dir).ok();
@@ -707,7 +802,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
         16 | 17 => {
             // READDIR (16) and READDIRPLUS (17)
             let is_plus = proc_num == 17;
-            let Some(dir_ino) = r.read_fh() else {
+            let Some(dir_ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
                 return NfsProcOutcome::Ok;
@@ -723,7 +818,11 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 r.read_u32().unwrap_or(32768) as usize
             };
 
-            let guard = fs.lock().unwrap();
+            let Ok(guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_post_op_attr(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             let dir_attr = match guard.getattr(dir_ino) {
                 Ok(a) => a,
                 Err(e) => {
@@ -773,7 +872,7 @@ fn handle_nfs_proc<D: OpticalDevice>(
                 if is_plus {
                     w.write_post_op_attr(Some(attr), uid, gid);
                     w.write_bool(true);
-                    w.write_fh(*ino);
+                    w.write_fh(fh_secret, *ino);
                 }
             }
             w.write_bool(false); // end of entry list
@@ -782,12 +881,16 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         18 => {
             // FSSTAT
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
                 return NfsProcOutcome::Ok;
             };
-            let guard = fs.lock().unwrap();
+            let Ok(guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_post_op_attr(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             let attr = guard.getattr(ino).ok();
             let sf = guard.statfs();
             w.write_u32(NFS3_OK);
@@ -803,12 +906,16 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         19 => {
             // FSINFO
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
                 return NfsProcOutcome::Ok;
             };
-            let guard = fs.lock().unwrap();
+            let Ok(guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_post_op_attr(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             let attr = guard.getattr(ino).ok();
             w.write_u32(NFS3_OK);
             w.write_post_op_attr(attr.as_ref(), uid, gid);
@@ -827,12 +934,16 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         20 => {
             // PATHCONF
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_post_op_attr(None, uid, gid);
                 return NfsProcOutcome::Ok;
             };
-            let guard = fs.lock().unwrap();
+            let Ok(guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_post_op_attr(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             let attr = guard.getattr(ino).ok();
             w.write_u32(NFS3_OK);
             w.write_post_op_attr(attr.as_ref(), uid, gid);
@@ -846,14 +957,18 @@ fn handle_nfs_proc<D: OpticalDevice>(
         }
         21 => {
             // COMMIT
-            let Some(ino) = r.read_fh() else {
+            let Some(ino) = r.read_fh(fh_secret) else {
                 w.write_u32(NFS3ERR_STALE);
                 w.write_wcc_data(None, uid, gid);
                 return NfsProcOutcome::Ok;
             };
             let _offset = r.read_u64();
             let _count = r.read_u32();
-            let guard = fs.lock().unwrap();
+            let Ok(guard) = fs.lock() else {
+                w.write_u32(NFS3ERR_IO);
+                w.write_wcc_data(None, uid, gid);
+                return NfsProcOutcome::Ok;
+            };
             let post = guard.getattr(ino).ok();
             w.write_u32(NFS3_OK);
             w.write_wcc_data(post.as_ref(), uid, gid);
@@ -876,6 +991,7 @@ fn serve_connection<D: OpticalDevice>(
     mut stream: TcpStream,
     fs: Arc<Mutex<OverlayFs<D>>>,
     stop: Arc<AtomicBool>,
+    auth: Arc<NfsAuthState>,
 ) {
     // On macOS/BSD, accept() inherits O_NONBLOCK from a non-blocking TcpListener!
     let _ = stream.set_nonblocking(false);
@@ -914,11 +1030,11 @@ fn serve_connection<D: OpticalDevice>(
         match prog {
             PROG_MOUNT => {
                 write_rpc_reply_header(&mut w, xid, SUCCESS);
-                handle_mount_proc(proc_num, &mut r, &mut w);
+                handle_mount_proc(proc_num, &mut r, &mut w, &auth);
             }
             PROG_NFS => {
                 write_rpc_reply_header(&mut w, xid, SUCCESS);
-                match handle_nfs_proc(&fs, proc_num, &mut r, &mut w, uid, gid) {
+                match handle_nfs_proc(&fs, proc_num, &mut r, &mut w, uid, gid, &auth.fh_secret) {
                     NfsProcOutcome::Ok => {}
                     NfsProcOutcome::GarbageArgs => {
                         w.buf.clear();
@@ -957,8 +1073,9 @@ pub struct Nfs3MountHandle {
 }
 
 impl Nfs3MountHandle {
-    pub fn start_server_only<D: OpticalDevice + Send + 'static>(
+    fn start_server_internal<D: OpticalDevice + Send + 'static>(
         fs: Arc<Mutex<OverlayFs<D>>>,
+        auth: Arc<NfsAuthState>,
     ) -> Result<(u16, Arc<AtomicBool>, JoinHandle<()>)> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
@@ -975,9 +1092,10 @@ impl Nfs3MountHandle {
                         Ok((stream, _addr)) => {
                             let fs_clone = Arc::clone(&fs);
                             let stop_conn = Arc::clone(&stop_bg);
+                            let auth_conn = Arc::clone(&auth);
                             let _ = thread::Builder::new()
                                 .name("macudf-nfs3-conn".into())
-                                .spawn(move || serve_connection(stream, fs_clone, stop_conn));
+                                .spawn(move || serve_connection(stream, fs_clone, stop_conn, auth_conn));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
@@ -990,17 +1108,53 @@ impl Nfs3MountHandle {
         Ok((port, stop, accept_thread))
     }
 
+    pub fn start_server_only<D: OpticalDevice + Send + 'static>(
+        fs: Arc<Mutex<OverlayFs<D>>>,
+    ) -> Result<(u16, Arc<AtomicBool>, JoinHandle<()>)> {
+        let rand16 = random_bytes_16();
+        let mut fh_secret = [0u8; 8];
+        fh_secret.copy_from_slice(&rand16[0..8]);
+        let auth = Arc::new(NfsAuthState {
+            fh_secret,
+            export_path: None,
+            one_shot_mnt: false,
+            mnt_consumed: AtomicBool::new(false),
+        });
+        Self::start_server_internal(fs, auth)
+    }
+
+    /// Start server with full hardened auth (random 64-bit FH secret + one-shot secret export path).
+    pub fn start_hardened_server_only<D: OpticalDevice + Send + 'static>(
+        fs: Arc<Mutex<OverlayFs<D>>>,
+    ) -> Result<(u16, String, Arc<AtomicBool>, JoinHandle<()>)> {
+        let rand16 = random_bytes_16();
+        let mut fh_secret = [0u8; 8];
+        let mut exp_secret = [0u8; 8];
+        fh_secret.copy_from_slice(&rand16[0..8]);
+        exp_secret.copy_from_slice(&rand16[8..16]);
+        let export_path = format!("/macudf-{}", hex_encode_8(&exp_secret));
+        let auth = Arc::new(NfsAuthState {
+            fh_secret,
+            export_path: Some(export_path.clone()),
+            one_shot_mnt: true,
+            mnt_consumed: AtomicBool::new(false),
+        });
+        let (port, stop, handle) = Self::start_server_internal(fs, auth)?;
+        Ok((port, export_path, stop, handle))
+    }
+
     pub fn mount<D: OpticalDevice + Send + 'static>(
         fs: Arc<Mutex<OverlayFs<D>>>,
         mountpoint: &Path,
     ) -> Result<Self> {
-        let (port, stop, accept_thread) = Self::start_server_only(fs)?;
+        let (port, export_path, stop, accept_thread) = Self::start_hardened_server_only(fs)?;
 
         let opts = format!(
             "vers=3,tcp,port={port},mountport={port},nolocks,noac,nfc,soft,intr,rsize=65536,wsize=65536"
         );
+        let remote = format!("127.0.0.1:{export_path}");
         let output = Command::new("/sbin/mount_nfs")
-            .args(["-o", &opts, "127.0.0.1:/"])
+            .args(["-o", &opts, &remote])
             .arg(mountpoint)
             .output()?;
 

@@ -175,3 +175,64 @@ fn commit_preflight_rejects_out_of_space_before_burning_any_sector() {
     let mut cold = UdfVolume::open(vol.into_device()).unwrap();
     assert_eq!(cold.read_file("/small.txt").unwrap(), b"fits");
 }
+
+#[test]
+fn interrupted_burn_deep_vat_recovery_cdr_with_linking_gaps() {
+    use macudf_mmc::OpticalDevice;
+
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+    let mut vol = UdfVolume::format_blank(dev, "RECOVER").unwrap();
+    vol.write_file("/x.txt", b"survived power loss!".to_vec())
+        .unwrap();
+
+    // Simulate an interrupted burn writing 300 sectors of raw file payload with NO trailing VAT
+    // (> 128 sectors past the previous VAT, with a real CD-R 7-sector linking gap in between!)
+    let mut dev = vol.into_device();
+    let nwa = dev.nwa();
+    dev.write_sectors(nwa, &vec![0xAAu8; 300 * 2048]).unwrap();
+
+    let mut recovered = UdfVolume::open(dev).expect("deep scan must recover previous VAT");
+    let info = recovered.info().unwrap();
+    assert!(info.recovered_from_interrupted_burn);
+    assert_eq!(recovered.read_file("/x.txt").unwrap(), b"survived power loss!");
+}
+
+#[test]
+fn range_read_matches_exact_slices_across_sector_and_chunk_boundaries() {
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::DvdR { ecc_pad: true }, 16_384);
+    let mut vol = UdfVolume::format_blank(dev, "RANGE_READ").unwrap();
+
+    let big: Vec<u8> = (0..(260 * 1024))
+        .map(|i| ((i * 17 + (i >> 8) * 31) & 0xFF) as u8)
+        .collect();
+    vol.write_file("/big.bin", big.clone()).unwrap();
+    vol.write_file("/tiny.txt", b"inline payload".to_vec())
+        .unwrap();
+
+    let entries = vol.list_dir("/", false).unwrap();
+    let big_v = entries.iter().find(|e| e.name == "big.bin").unwrap().virtual_lbn;
+    let tiny_v = entries.iter().find(|e| e.name == "tiny.txt").unwrap().virtual_lbn;
+
+    // Inline file slices
+    assert_eq!(vol.read_file_range_by_v_lbn(tiny_v, 0, 6).unwrap(), b"inline");
+    assert_eq!(vol.read_file_range_by_v_lbn(tiny_v, 7, 100).unwrap(), b"payload");
+    assert!(vol.read_file_range_by_v_lbn(tiny_v, 100, 10).unwrap().is_empty());
+
+    // Multi-sector file slices: start, straddling 2048B boundary, straddling 64 KiB boundary, tail, past EOF
+    for &(off, len) in &[
+        (0usize, 13usize),
+        (2040, 25),
+        (65_500, 100),
+        (131_072, 70_000),
+        (big.len() - 50, 200),
+        (big.len(), 64),
+    ] {
+        let got = vol.read_file_range_by_v_lbn(big_v, off as u64, len).unwrap();
+        let expected = if off >= big.len() {
+            &[][..]
+        } else {
+            &big[off..(off + len).min(big.len())]
+        };
+        assert_eq!(got, expected, "mismatch at off={off}, len={len}");
+    }
+}

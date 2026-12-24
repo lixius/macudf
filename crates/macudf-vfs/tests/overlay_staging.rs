@@ -486,3 +486,111 @@ fn fuzz_overlay_random_operations_cdr_and_dvdr() {
     run_fuzz_session(MockMediaKind::DvdR { ecc_pad: true }, 0xD00D_0001);
     run_fuzz_session(MockMediaKind::DvdR { ecc_pad: true }, 0xD00D_0002);
 }
+
+#[test]
+fn lock_free_three_phase_sync_handles_concurrent_mutations_for_next_batch() {
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::DvdR { ecc_pad: true }, 16_384);
+    let mut vol = UdfVolume::format_blank(dev, "LOCKFREE").unwrap();
+    vol.write_file("/uncached.txt", b"on disc only".to_vec())
+        .unwrap();
+    let mut ov = OverlayFs::open(vol).unwrap();
+
+    // Prime LRU read cache for `/uncached.txt`? Leave it uncached first, stage `/a.txt` v1
+    let a = ov.create(ROOT_INO, "a.txt").unwrap();
+    let v1_payload = vec![b'1'; 10_000];
+    ov.write(a.ino, 0, &v1_payload).unwrap();
+
+    // Phase 1: prepare sync (hands `UdfVolume` to `PreparedSync` and freezes `a.txt` v1)
+    let prepared = ov.prepare_sync().unwrap().expect("dirty batch prepared");
+    assert!(ov.is_sync_in_flight());
+
+    // While Phase 2 runs without lock:
+    // - Uncached OnDisc read returns Busy (never panics!)
+    let uncached_ino = ov.resolve_path_ino("/uncached.txt").unwrap();
+    assert!(matches!(ov.read(uncached_ino, 0, 12), Err(VfsError::Busy)));
+
+    // - Finder concurrently overwrites `a.txt` with v2 AND creates `b.txt`!
+    //   Must fork a fresh staging file without mutating the frozen v1 snapshot!
+    ov.truncate(a.ino, 0).unwrap();
+    ov.write(a.ino, 0, b"version-2-during-burn").unwrap();
+    let b = ov.create(ROOT_INO, "b.txt").unwrap();
+    ov.write(b.ino, 0, b"created-during-burn").unwrap();
+
+    // Phase 2: execute burn completely outside `ov`!
+    let completed = prepared.execute();
+
+    // Phase 3: finish sync
+    let rep1 = ov.finish_sync(completed).unwrap();
+    assert!(rep1.ops_committed >= 1);
+    assert!(!ov.is_sync_in_flight());
+
+    // Batch 1 burned `a.txt` v1, while concurrent v2 & `b.txt` MUST remain dirty for Batch 2!
+    assert!(ov.pending_summary().is_dirty());
+    assert_eq!(ov.read(a.ino, 0, 100).unwrap(), b"version-2-during-burn");
+    assert_eq!(ov.read(b.ino, 0, 100).unwrap(), b"created-during-burn");
+    assert_eq!(ov.read(uncached_ino, 0, 100).unwrap(), b"on disc only");
+
+    // Batch 2 commits v2 + `b.txt` cleanly
+    ov.sync_to_disc().unwrap();
+    assert!(!ov.pending_summary().is_dirty());
+
+    let mut cold = UdfVolume::open(ov.into_volume().into_device()).unwrap();
+    assert_eq!(cold.read_file("/a.txt").unwrap(), b"version-2-during-burn");
+    assert_eq!(cold.read_file("/b.txt").unwrap(), b"created-during-burn");
+    assert_eq!(cold.read_file("/uncached.txt").unwrap(), b"on disc only");
+}
+
+#[test]
+fn persistent_staging_journal_recovers_after_simulated_crash() {
+    let stage_root = std::env::temp_dir().join(format!(
+        "macudf-persist-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&stage_root);
+
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+    let mut vol = UdfVolume::format_blank(dev, "PERSIST_TEST").unwrap();
+    vol.write_file("/existing.txt", b"old text".to_vec()).unwrap();
+    vol.write_file("/obsolete.txt", b"delete me".to_vec()).unwrap();
+
+    // Session 1: stage mutations then drop WITHOUT syncing (simulating crash / SIGKILL)
+    let dev_after_crash = {
+        let mut ov = OverlayFs::open_persistent(vol, &stage_root).unwrap();
+        let docs = ov.mkdir(ROOT_INO, "docs").unwrap();
+        let rep = ov.create(docs.ino, "report.txt").unwrap();
+        ov.write(rep.ino, 0, b"unsynced valuable report").unwrap();
+
+        let ex = ov.resolve_path_ino("/existing.txt").unwrap();
+        ov.truncate(ex, 0).unwrap();
+        ov.write(ex, 0, b"updated text").unwrap();
+
+        ov.unlink(ROOT_INO, "obsolete.txt").unwrap();
+        ov.into_volume().into_device()
+    };
+
+    // Session 2: reopen same disc with same persistent staging root -> auto-recovers all changes!
+    let vol2 = UdfVolume::open(dev_after_crash).unwrap();
+    let mut ov2 = OverlayFs::open_persistent(vol2, &stage_root).unwrap();
+    assert!(ov2.recovered_pending_count() >= 3);
+    assert!(ov2.pending_summary().is_dirty());
+
+    let rep_ino = ov2.resolve_path_ino("/docs/report.txt").unwrap();
+    assert_eq!(ov2.read(rep_ino, 0, 100).unwrap(), b"unsynced valuable report");
+    let ex_ino = ov2.resolve_path_ino("/existing.txt").unwrap();
+    assert_eq!(ov2.read(ex_ino, 0, 100).unwrap(), b"updated text");
+    assert!(ov2.resolve_path_ino("/obsolete.txt").is_err());
+
+    // Now sync recovered changes to optical disc and verify cold!
+    ov2.sync_to_disc().unwrap();
+    assert!(!ov2.pending_summary().is_dirty());
+
+    let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
+    assert_eq!(
+        cold.read_file("/docs/report.txt").unwrap(),
+        b"unsynced valuable report"
+    );
+    assert_eq!(cold.read_file("/existing.txt").unwrap(), b"updated text");
+    assert!(cold.read_file("/obsolete.txt").is_err());
+
+    let _ = std::fs::remove_dir_all(&stage_root);
+}

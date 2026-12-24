@@ -147,3 +147,55 @@ fn embedded_nfs3_full_crud_and_sync_to_udf() {
     assert!(cold.read_file("/seed.txt").is_err());
     assert_eq!(cold.read_file("/中文.txt").unwrap(), payload);
 }
+
+#[test]
+fn hardened_nfs3_blocks_forged_fh_wrong_export_and_second_mnt() {
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::DvdR { ecc_pad: true }, 16_384);
+    let vol = UdfVolume::format_blank(dev, "NFS_AUTH").unwrap();
+    let fs = Arc::new(Mutex::new(OverlayFs::open(vol).unwrap()));
+
+    let (port, secret_export, stop, handle) =
+        Nfs3MountHandle::start_hardened_server_only(Arc::clone(&fs)).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+
+    // 1. EXPORT(5) must NOT disclose the secret export path
+    let exp_rep = rpc_call(&mut stream, 1, 100_005, 5, &[]);
+    assert_eq!(u32::from_be_bytes(exp_rep[0..4].try_into().unwrap()), 0);
+
+    // 2. MNT(1) with wrong export path "/" -> MNT3ERR_ACCES (13)
+    let mut bad_mnt = Vec::new();
+    xdr_opaque(&mut bad_mnt, b"/");
+    let bad_rep = rpc_call(&mut stream, 2, 100_005, 1, &bad_mnt);
+    assert_eq!(u32::from_be_bytes(bad_rep[0..4].try_into().unwrap()), 13);
+
+    // 3. Forged predictable FH ("MACUDFFH" || ROOT_INO) -> NFS3ERR_STALE (70)
+    let mut forged_fh = Vec::new();
+    forged_fh.extend_from_slice(b"MACUDFFH");
+    forged_fh.extend_from_slice(&1u64.to_be_bytes());
+    let mut ga_bad = Vec::new();
+    xdr_opaque(&mut ga_bad, &forged_fh);
+    let ga_bad_rep = rpc_call(&mut stream, 3, 100_003, 1, &ga_bad);
+    assert_eq!(u32::from_be_bytes(ga_bad_rep[0..4].try_into().unwrap()), 70);
+
+    // 4. First MNT(1) with valid secret export token succeeds and yields valid random-secret FH
+    let mut ok_mnt = Vec::new();
+    xdr_opaque(&mut ok_mnt, secret_export.as_bytes());
+    let ok_rep = rpc_call(&mut stream, 4, 100_005, 1, &ok_mnt);
+    assert_eq!(u32::from_be_bytes(ok_rep[0..4].try_into().unwrap()), 0);
+    let fh_len = u32::from_be_bytes(ok_rep[4..8].try_into().unwrap()) as usize;
+    let valid_root_fh = ok_rep[8..8 + fh_len].to_vec();
+
+    // 5. Second MNT(1) even with the same token is rejected (one-shot MNT)!
+    let second_rep = rpc_call(&mut stream, 5, 100_005, 1, &ok_mnt);
+    assert_eq!(u32::from_be_bytes(second_rep[0..4].try_into().unwrap()), 13);
+
+    // 6. Legitimate GETATTR(1) using the authentic FH succeeds
+    let mut ga_ok = Vec::new();
+    xdr_opaque(&mut ga_ok, &valid_root_fh);
+    let ga_ok_rep = rpc_call(&mut stream, 6, 100_003, 1, &ga_ok);
+    assert_eq!(u32::from_be_bytes(ga_ok_rep[0..4].try_into().unwrap()), 0);
+
+    drop(stream);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

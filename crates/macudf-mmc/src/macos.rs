@@ -1,6 +1,6 @@
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::ffi::CStr;
+    use std::ffi::{CStr, CString};
     use std::os::raw::c_char;
 
     use crate::cdb::DataDirection;
@@ -59,16 +59,23 @@ mod imp {
         ) -> i32;
         fn macudf_close_drive(handle: *mut MacScsiHandle);
         fn macudf_start_optical_mount_blocker() -> *mut MacMountBlocker;
+        fn macudf_blocker_set_enabled(blocker: *mut MacMountBlocker, enabled: i32);
+        fn macudf_blocker_allow_and_mount_bsd(
+            blocker: *mut MacMountBlocker,
+            bsd_name: *const c_char,
+        ) -> i32;
+        fn macudf_blocker_clear_allowlist(blocker: *mut MacMountBlocker);
         fn macudf_stop_optical_mount_blocker(blocker: *mut MacMountBlocker);
     }
 
-    /// RAII guard that rejects macOS DiskArbitration auto-mounts on optical discs (CD/DVD/BD)
-    /// while MacUDF daemon is active, preventing `/sbin/mount_udf` from stalling on open CD-R tracks.
+    /// RAII guard that selectively intercepts macOS DiskArbitration auto-mounts on optical discs
+    /// managed by MacUDF while allowing Audio CDs, ISO-9660, HFS/FAT, and allowlisted discs through.
     pub struct OpticalMountBlocker {
         raw: *mut MacMountBlocker,
     }
 
     unsafe impl Send for OpticalMountBlocker {}
+    unsafe impl Sync for OpticalMountBlocker {}
 
     impl OpticalMountBlocker {
         pub fn start() -> Option<Self> {
@@ -77,6 +84,28 @@ mod imp {
                 None
             } else {
                 Some(Self { raw })
+            }
+        }
+
+        pub fn set_enabled(&self, enabled: bool) {
+            if !self.raw.is_null() {
+                unsafe { macudf_blocker_set_enabled(self.raw, if enabled { 1 } else { 0 }) };
+            }
+        }
+
+        pub fn allow_and_mount_bsd(&self, bsd_name: &str) -> bool {
+            if self.raw.is_null() {
+                return false;
+            }
+            let Ok(c_bsd) = CString::new(bsd_name) else {
+                return false;
+            };
+            unsafe { macudf_blocker_allow_and_mount_bsd(self.raw, c_bsd.as_ptr()) == 0 }
+        }
+
+        pub fn clear_allowlist(&self) {
+            if !self.raw.is_null() {
+                unsafe { macudf_blocker_clear_allowlist(self.raw) };
             }
         }
     }

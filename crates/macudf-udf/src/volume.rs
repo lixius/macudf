@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
-use macudf_mmc::{CloseFunction, DiscStatus, OpticalDevice, SECTOR_SIZE};
+use macudf_mmc::{CloseFunction, DiscStatus, MAX_TRANSFER_SECTORS, OpticalDevice, SECTOR_SIZE};
 
 use crate::descriptors::{
     NO_PREV_VAT, ParsedFid, ParsedIcb, ParsedVat, VolumeDescriptors, build_avdp_sector,
@@ -66,6 +69,7 @@ pub struct VolumeInfo {
     pub num_sessions: u16,
     pub active_track: u16,
     pub session_open: bool,
+    pub recovered_from_interrupted_burn: bool,
 }
 
 /// A batch of mutations staged in memory and committed as ONE sequential write + ONE VAT update!
@@ -77,6 +81,26 @@ pub enum StagedOp {
     Rename { from: String, to: String },
 }
 
+/// Payload source for streaming burn in `UdfVolume::commit_tree`.
+#[derive(Debug, Clone)]
+pub enum TreeFileSource {
+    Memory(Vec<u8>),
+    FilePath { path: PathBuf, len: u64 },
+}
+
+impl TreeFileSource {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Memory(b) => b.len() as u64,
+            Self::FilePath { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Declarative file write inside a `TreeCommitPlan`.
 #[derive(Debug, Clone)]
 pub struct TreeFileWrite {
@@ -84,7 +108,7 @@ pub struct TreeFileWrite {
     pub v_lbn: Option<u32>,
     pub unique_id: Option<u64>,
     pub mtime_sec: i64,
-    pub data: Vec<u8>,
+    pub source: TreeFileSource,
 }
 
 /// Declarative child entry inside a `TreeDirWrite`.
@@ -134,6 +158,7 @@ pub struct UdfVolume<D: OpticalDevice> {
     vat: Option<ParsedVat>,
     vat_icb_phys_lbn: Option<u32>,
     next_unique_id: u64,
+    recovered_from_interrupted_burn: bool,
 }
 
 impl<D: OpticalDevice> UdfVolume<D> {
@@ -173,6 +198,55 @@ impl<D: OpticalDevice> UdfVolume<D> {
             return Err(UdfError::IsADirectory(format!("vLBN {v_lbn}")));
         }
         self.read_icb_data(&icb)
+    }
+
+    /// Read a byte range `[offset, offset + len)` from a regular file by its virtual LBN,
+    /// fetching ONLY the optical sectors overlapping the requested range!
+    pub fn read_file_range_by_v_lbn(
+        &mut self,
+        v_lbn: u32,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let part_ref = self
+            .vds
+            .virtual_part_ref
+            .unwrap_or(self.vds.physical_part_ref);
+        let icb = self.read_icb(LbAddr {
+            lbn: v_lbn,
+            partition_ref: part_ref,
+        })?;
+        if icb.file_type == file_type::DIRECTORY {
+            return Err(UdfError::IsADirectory(format!("vLBN {v_lbn}")));
+        }
+        Self::read_icb_range_raw(
+            &mut self.device,
+            &self.vds,
+            self.vat.as_ref(),
+            &icb,
+            offset,
+            len,
+        )
+    }
+
+    /// Compute a stable hex fingerprint for this volume (used to scope persistent staging directories).
+    pub fn volume_fingerprint(&self) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&mut h, self.vds.volume_label.as_bytes());
+        mix(&mut h, &self.vds.partition_start.to_le_bytes());
+        mix(&mut h, &self.vds.partition_length.to_le_bytes());
+        mix(&mut h, &self.vds.tag_serial.to_le_bytes());
+        mix(&mut h, &self.root_icb.location.lbn.to_le_bytes());
+        format!("{h:016x}")
     }
 
     /// Format a blank CD-R / DVD-R (or mock disc) with Windows Live File System–compatible
@@ -367,6 +441,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
             vat: Some(vat),
             vat_icb_phys_lbn: Some(vat_lbn),
             next_unique_id: 16,
+            recovered_from_interrupted_burn: false,
         })
     }
 
@@ -409,12 +484,15 @@ impl<D: OpticalDevice> UdfVolume<D> {
         }
 
         // 3. If Virtual Partition exists, locate and load the latest VAT ICB by scanning backwards from last_lba
-        let (vat, vat_icb_phys_lbn) = if vds.virtual_part_ref.is_some() {
-            let (parsed_vat, phys_lbn) = Self::find_and_load_vat(&mut device, &vds, last_lba)?;
-            (Some(parsed_vat), Some(phys_lbn))
-        } else {
-            (None, None)
-        };
+        //    (fast 128-sector tail scan with automatic chunked deep-scan recovery after interrupted burns).
+        let (vat, vat_icb_phys_lbn, recovered_from_interrupted_burn) =
+            if vds.virtual_part_ref.is_some() {
+                let (parsed_vat, phys_lbn, deep_recovered) =
+                    Self::find_and_load_vat(&mut device, &vds, last_lba)?;
+                (Some(parsed_vat), Some(phys_lbn), deep_recovered)
+            } else {
+                (None, None, false)
+            };
 
         // 4. Read File Set Descriptor -> Root Directory ICB
         let fsd_phys = Self::resolve_lba_raw(&vds, vat.as_ref(), vds.fsd_location.location)?;
@@ -444,6 +522,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
             vat,
             vat_icb_phys_lbn,
             next_unique_id: next_uid,
+            recovered_from_interrupted_burn,
         })
     }
 
@@ -484,35 +563,91 @@ impl<D: OpticalDevice> UdfVolume<D> {
         parse_vds_sectors(&sectors, mvds_ext, rvds_ext)
     }
 
+    fn try_parse_vat_sector(
+        device: &mut D,
+        vds: &VolumeDescriptors,
+        sec: &[u8],
+        lba: u32,
+    ) -> Option<(ParsedVat, u32)> {
+        let icb = ParsedIcb::parse(sec).ok()?;
+        if icb.file_type == file_type::VAT {
+            let data = Self::read_icb_data_raw(device, vds, None, &icb).ok()?;
+            let vat = ParsedVat::parse_udf201(&data).ok()?;
+            return Some((vat, lba - vds.partition_start));
+        }
+        if icb.file_type == file_type::UNSPECIFIED {
+            if let Ok(data) = Self::read_icb_data_raw(device, vds, None, &icb) {
+                if let Ok(vat) = ParsedVat::parse_udf150(&data) {
+                    return Some((vat, lba - vds.partition_start));
+                }
+            }
+        }
+        None
+    }
+
     fn find_and_load_vat(
         device: &mut D,
         vds: &VolumeDescriptors,
         last_lba: u32,
-    ) -> Result<(ParsedVat, u32)> {
-        // Scan backwards up to 128 sectors (handles DVD-R 16-sector ECC padding & CD-R linking gaps)
-        let min_lba = last_lba.saturating_sub(128).max(vds.partition_start);
-        for lba in (min_lba..=last_lba).rev() {
+    ) -> Result<(ParsedVat, u32, bool)> {
+        if last_lba < vds.partition_start {
+            return Err(UdfError::InvalidUdf(format!(
+                "last_lba {last_lba} is before partition start {}",
+                vds.partition_start
+            )));
+        }
+
+        // Fast path: scan backwards up to 128 sectors (handles DVD-R 16-sector ECC padding & CD-R linking gaps)
+        let fast_min = last_lba.saturating_sub(128).max(vds.partition_start);
+        for lba in (fast_min..=last_lba).rev() {
             let Ok(sec) = device.read_sector(lba) else {
                 continue;
             };
-            let Ok(icb) = ParsedIcb::parse(&sec) else {
-                continue;
-            };
-            if icb.file_type == file_type::VAT {
-                let data = Self::read_icb_data_raw(device, vds, None, &icb)?;
-                let vat = ParsedVat::parse_udf201(&data)?;
-                return Ok((vat, lba - vds.partition_start));
+            if let Some((vat, rel)) = Self::try_parse_vat_sector(device, vds, &sec, lba) {
+                return Ok((vat, rel, false));
             }
-            if icb.file_type == file_type::UNSPECIFIED {
-                if let Ok(data) = Self::read_icb_data_raw(device, vds, None, &icb) {
-                    if let Ok(vat) = ParsedVat::parse_udf150(&data) {
-                        return Ok((vat, lba - vds.partition_start));
+        }
+
+        // Deep fallback recovery: if a burn was interrupted mid-file (power loss / cable pull),
+        // the tail contains raw data sectors without a VAT. Scan backwards in 32-sector chunks
+        // (with automatic single-sector fallback when a chunk straddles a CD-R linking gap) all the
+        // way back to `partition_start` to recover the last complete VAT snapshot!
+        let mut cursor = fast_min;
+        let mut chunk_buf = vec![0u8; MAX_TRANSFER_SECTORS * SECTOR_SIZE];
+        while cursor > vds.partition_start {
+            let chunk_start = cursor
+                .saturating_sub(MAX_TRANSFER_SECTORS as u32)
+                .max(vds.partition_start);
+            let chunk_len = (cursor - chunk_start) as usize;
+            let byte_len = chunk_len * SECTOR_SIZE;
+            if device
+                .read_sectors(chunk_start, chunk_len as u16, &mut chunk_buf[..byte_len])
+                .is_ok()
+            {
+                for i in (0..chunk_len).rev() {
+                    let lba = chunk_start + i as u32;
+                    let sec = &chunk_buf[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE];
+                    if let Some((vat, rel)) = Self::try_parse_vat_sector(device, vds, sec, lba) {
+                        return Ok((vat, rel, true));
+                    }
+                }
+            } else {
+                // Chunk straddled a linking gap or damaged sector: fall back to single-sector probes
+                for lba in (chunk_start..cursor).rev() {
+                    let Ok(sec) = device.read_sector(lba) else {
+                        continue;
+                    };
+                    if let Some((vat, rel)) = Self::try_parse_vat_sector(device, vds, &sec, lba) {
+                        return Ok((vat, rel, true));
                     }
                 }
             }
+            cursor = chunk_start;
         }
+
         Err(UdfError::InvalidUdf(format!(
-            "Could not locate VAT ICB scanning backwards from LBA {last_lba}"
+            "Could not locate VAT ICB scanning backwards from LBA {last_lba} to {}",
+            vds.partition_start
         )))
     }
 
@@ -654,6 +789,189 @@ impl<D: OpticalDevice> UdfVolume<D> {
         }
     }
 
+    fn read_icb_range_raw(
+        device: &mut D,
+        vds: &VolumeDescriptors,
+        vat: Option<&ParsedVat>,
+        icb: &ParsedIcb,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let file_size = icb.information_length;
+        if len == 0 || offset >= file_size {
+            return Ok(Vec::new());
+        }
+        let want_len = (len as u64).min(file_size - offset) as usize;
+        let want_end = offset.saturating_add(want_len as u64);
+
+        match icb.alloc_strategy() {
+            alloc_type::INLINE => {
+                if (icb.alloc_descriptors.len() as u64) < want_end {
+                    return Err(UdfError::InvalidUdf(
+                        "Inline allocation data shorter than information_length".into(),
+                    ));
+                }
+                Ok(icb.alloc_descriptors[offset as usize..want_end as usize].to_vec())
+            }
+            alloc_type::SHORT_AD => {
+                let mut out = Vec::with_capacity(want_len);
+                let mut cur_ads = icb.alloc_descriptors.clone();
+                let mut idx = 0usize;
+                let mut file_pos: u64 = 0;
+                let mut visited_aeds: HashSet<u32> = HashSet::new();
+                while idx + 8 <= cur_ads.len() && file_pos < want_end {
+                    let ad = ShortAd::parse(&cur_ads[idx..idx + 8]);
+                    idx += 8;
+                    let ext_len = ad.length() as u64;
+                    if ext_len == 0 {
+                        break;
+                    }
+                    match ad.extent_type() {
+                        0 => {
+                            let ext_start = file_pos;
+                            let ext_end = file_pos.saturating_add(ext_len);
+                            file_pos = ext_end;
+                            if ext_end <= offset {
+                                continue;
+                            }
+                            let ov_start = offset.max(ext_start);
+                            let ov_end = want_end.min(ext_end);
+                            let ov_len = (ov_end - ov_start) as usize;
+                            let rel_off = ov_start - ext_start;
+                            let lba = vds.partition_start + ad.position;
+                            Self::append_sector_slice(device, lba, rel_off, ov_len, &mut out)?;
+                        }
+                        1 | 2 => {
+                            let ext_start = file_pos;
+                            let ext_end = file_pos.saturating_add(ext_len);
+                            file_pos = ext_end;
+                            if ext_end <= offset {
+                                continue;
+                            }
+                            let ov_start = offset.max(ext_start);
+                            let ov_end = want_end.min(ext_end);
+                            out.resize(out.len() + (ov_end - ov_start) as usize, 0);
+                        }
+                        3 => {
+                            let aed_lba = vds.partition_start + ad.position;
+                            if visited_aeds.len() >= MAX_AED_DEPTH || !visited_aeds.insert(aed_lba) {
+                                return Err(UdfError::InvalidUdf(format!(
+                                    "AED continuation loop or depth limit exceeded at LBA {aed_lba}"
+                                )));
+                            }
+                            let aed_sec = device.read_sector(aed_lba)?;
+                            let aed_len =
+                                u32::from_le_bytes(aed_sec[20..24].try_into().unwrap()) as usize;
+                            cur_ads = aed_sec[24..(24 + aed_len).min(SECTOR_SIZE)].to_vec();
+                            idx = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                if out.len() < want_len {
+                    out.resize(want_len, 0);
+                }
+                Ok(out)
+            }
+            alloc_type::LONG_AD => {
+                let mut out = Vec::with_capacity(want_len);
+                let mut cur_ads = icb.alloc_descriptors.clone();
+                let mut idx = 0usize;
+                let mut file_pos: u64 = 0;
+                let mut visited_aeds: HashSet<u32> = HashSet::new();
+                while idx + 16 <= cur_ads.len() && file_pos < want_end {
+                    let ad = LongAd::parse(&cur_ads[idx..idx + 16]);
+                    idx += 16;
+                    let ext_len = ad.length() as u64;
+                    if ext_len == 0 {
+                        break;
+                    }
+                    match ad.extent_type() {
+                        0 => {
+                            let ext_start = file_pos;
+                            let ext_end = file_pos.saturating_add(ext_len);
+                            file_pos = ext_end;
+                            if ext_end <= offset {
+                                continue;
+                            }
+                            let ov_start = offset.max(ext_start);
+                            let ov_end = want_end.min(ext_end);
+                            let ov_len = (ov_end - ov_start) as usize;
+                            let rel_off = ov_start - ext_start;
+                            let lba = Self::resolve_lba_raw(vds, vat, ad.location)?;
+                            Self::append_sector_slice(device, lba, rel_off, ov_len, &mut out)?;
+                        }
+                        1 | 2 => {
+                            let ext_start = file_pos;
+                            let ext_end = file_pos.saturating_add(ext_len);
+                            file_pos = ext_end;
+                            if ext_end <= offset {
+                                continue;
+                            }
+                            let ov_start = offset.max(ext_start);
+                            let ov_end = want_end.min(ext_end);
+                            out.resize(out.len() + (ov_end - ov_start) as usize, 0);
+                        }
+                        3 => {
+                            let lba = Self::resolve_lba_raw(vds, vat, ad.location)?;
+                            if visited_aeds.len() >= MAX_AED_DEPTH || !visited_aeds.insert(lba) {
+                                return Err(UdfError::InvalidUdf(format!(
+                                    "AED continuation loop or depth limit exceeded at LBA {lba}"
+                                )));
+                            }
+                            let aed_sec = device.read_sector(lba)?;
+                            let aed_len =
+                                u32::from_le_bytes(aed_sec[20..24].try_into().unwrap()) as usize;
+                            cur_ads = aed_sec[24..(24 + aed_len).min(SECTOR_SIZE)].to_vec();
+                            idx = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                if out.len() < want_len {
+                    out.resize(want_len, 0);
+                }
+                Ok(out)
+            }
+            other => Err(UdfError::Unsupported(format!(
+                "Unsupported ICB allocation strategy {other}"
+            ))),
+        }
+    }
+
+    fn append_sector_slice(
+        device: &mut D,
+        extent_base_lba: u32,
+        rel_off: u64,
+        want_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if want_bytes == 0 {
+            return Ok(());
+        }
+        let first_sec = (rel_off / SECTOR_SIZE as u64) as u32;
+        let mut skip_in_chunk = (rel_off % SECTOR_SIZE as u64) as usize;
+        let total_span = skip_in_chunk + want_bytes;
+        let mut remaining_sectors = total_span.div_ceil(SECTOR_SIZE);
+        let mut remaining_bytes = want_bytes;
+        let mut cur_lba = extent_base_lba.saturating_add(first_sec);
+
+        let mut buf = vec![0u8; MAX_TRANSFER_SECTORS * SECTOR_SIZE];
+        while remaining_sectors > 0 && remaining_bytes > 0 {
+            let chunk = remaining_sectors.min(MAX_TRANSFER_SECTORS);
+            let byte_len = chunk * SECTOR_SIZE;
+            device.read_sectors(cur_lba, chunk as u16, &mut buf[..byte_len])?;
+            let avail = byte_len - skip_in_chunk;
+            let take = remaining_bytes.min(avail);
+            out.extend_from_slice(&buf[skip_in_chunk..skip_in_chunk + take]);
+            skip_in_chunk = 0;
+            cur_lba += chunk as u32;
+            remaining_sectors -= chunk;
+            remaining_bytes -= take;
+        }
+        Ok(())
+    }
+
     fn append_sectors(
         device: &mut D,
         start_lba: u32,
@@ -753,7 +1071,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
             ),
             None => (self.vds.volume_label.clone(), UDF_REV_201, 0, 0, 1),
         };
-        let closed = disc.disc_status == DiscStatus::Complete || !track.nwa_valid;
+        let closed = disc.disc_status == DiscStatus::Complete || !track.nwa_valid || track.damage;
         let session_open = !closed && !track.blank;
         Ok(VolumeInfo {
             label,
@@ -771,6 +1089,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
             num_sessions: disc.num_sessions.max(1),
             active_track: track.track_number.max(1),
             session_open,
+            recovered_from_interrupted_burn: self.recovered_from_interrupted_burn,
         })
     }
 
@@ -1431,10 +1750,19 @@ impl<D: OpticalDevice> UdfVolume<D> {
 
         let nwa_abs = track.next_writable_address;
         let mut cur_phys_lbn = nwa_abs - self.vds.partition_start;
-        let mut out_sectors: Vec<[u8; SECTOR_SIZE]> = Vec::new();
+        let mut planned_sectors: usize = 0;
         let now_ts = UdfTimestamp::now_utc();
         let tag_serial = self.vds.tag_serial;
         let mut next_uid = self.next_unique_id;
+
+        enum BurnSegment {
+            Sector([u8; SECTOR_SIZE]),
+            Sectors(Vec<[u8; SECTOR_SIZE]>),
+            MemoryData(Vec<u8>),
+            FileData { path: PathBuf, len: u64 },
+            ZeroSectors(usize),
+        }
+        let mut segments: Vec<BurnSegment> = Vec::new();
 
         let mut new_vat = orig_vat.clone();
         new_vat.is_udf201 = true;
@@ -1493,7 +1821,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
             identities.insert(d.node_id, (v_lbn, uid));
         }
 
-        // 1. Emit new / modified regular files
+        // Phase 1: Layout planning (zero large file payloads loaded into RAM!)
         let mut bytes_written: u64 = 0;
         for f in &plan.file_writes {
             let (file_v, file_uid) = identities[&f.node_id];
@@ -1502,11 +1830,24 @@ impl<D: OpticalDevice> UdfVolume<D> {
             } else {
                 now_ts
             };
-            bytes_written = bytes_written.saturating_add(f.data.len() as u64);
+            let file_len = f.source.len();
+            bytes_written = bytes_written.saturating_add(file_len);
 
-            let (efe_sec, efe_phys_lbn) = if f.data.len() <= MAX_INLINE_EFE_BYTES {
+            let (efe_sec, efe_phys_lbn) = if file_len <= MAX_INLINE_EFE_BYTES as u64 {
+                let inline_bytes: Vec<u8> = match &f.source {
+                    TreeFileSource::Memory(b) => b.clone(),
+                    TreeFileSource::FilePath { path, len } => {
+                        let mut buf = vec![0u8; *len as usize];
+                        if *len > 0 {
+                            let mut fh = File::open(path).map_err(macudf_mmc::MmcError::Io)?;
+                            fh.read_exact(&mut buf).map_err(macudf_mmc::MmcError::Io)?;
+                        }
+                        buf
+                    }
+                };
                 let phys = cur_phys_lbn;
                 cur_phys_lbn += 1;
+                planned_sectors += 1;
                 let sec = build_efe_sector(
                     tag_serial,
                     file_v,
@@ -1514,40 +1855,42 @@ impl<D: OpticalDevice> UdfVolume<D> {
                     alloc_type::INLINE,
                     FILE_PERMISSIONS,
                     1,
-                    f.data.len() as u64,
+                    file_len,
                     0,
                     file_ts,
                     file_uid,
-                    &f.data,
+                    &inline_bytes,
                 );
                 (sec, phys)
             } else {
                 let data_start_lbn = cur_phys_lbn;
-                let data_sectors = f.data.len().div_ceil(SECTOR_SIZE);
-                for i in 0..data_sectors {
-                    let mut sec = [0u8; SECTOR_SIZE];
-                    let s = i * SECTOR_SIZE;
-                    let e = (s + SECTOR_SIZE).min(f.data.len());
-                    sec[..e - s].copy_from_slice(&f.data[s..e]);
-                    out_sectors.push(sec);
-                    cur_phys_lbn += 1;
+                let data_sectors = file_len.div_ceil(SECTOR_SIZE as u64) as usize;
+                match &f.source {
+                    TreeFileSource::Memory(b) => segments.push(BurnSegment::MemoryData(b.clone())),
+                    TreeFileSource::FilePath { path, len } => segments.push(BurnSegment::FileData {
+                        path: path.clone(),
+                        len: *len,
+                    }),
                 }
+                cur_phys_lbn += data_sectors as u32;
+                planned_sectors += data_sectors;
 
                 let mut ad_bytes = Vec::new();
-                let mut rem = f.data.len();
+                let mut rem = file_len;
                 let mut ext_lbn = data_start_lbn;
                 while rem > 0 {
-                    let chunk = rem.min(MAX_SINGLE_EXTENT_BYTES);
+                    let chunk = rem.min(MAX_SINGLE_EXTENT_BYTES as u64);
                     let ad = LongAd::new_recorded(chunk as u32, ext_lbn, phys_part_ref);
                     let mut raw = [0u8; 16];
                     ad.write(&mut raw);
                     ad_bytes.extend_from_slice(&raw);
-                    ext_lbn += chunk.div_ceil(SECTOR_SIZE) as u32;
+                    ext_lbn += chunk.div_ceil(SECTOR_SIZE as u64) as u32;
                     rem -= chunk;
                 }
 
                 let phys = cur_phys_lbn;
                 cur_phys_lbn += 1;
+                planned_sectors += 1;
                 let sec = build_efe_sector(
                     tag_serial,
                     file_v,
@@ -1555,7 +1898,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                     alloc_type::LONG_AD,
                     FILE_PERMISSIONS,
                     1,
-                    f.data.len() as u64,
+                    file_len,
                     data_sectors as u64,
                     file_ts,
                     file_uid,
@@ -1564,7 +1907,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                 (sec, phys)
             };
 
-            out_sectors.push(efe_sec);
+            segments.push(BurnSegment::Sector(efe_sec));
             if (file_v as usize) >= new_vat.entries.len() {
                 return Err(UdfError::InvalidUdf(format!(
                     "File virtual LBN {file_v} out of VAT bounds"
@@ -1573,7 +1916,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
             new_vat.entries[file_v as usize] = efe_phys_lbn;
         }
 
-        // 2. Emit every dirty directory directly from its final live child set (compacting deleted FIDs)
+        // 2. Plan dirty directories directly from their final live child sets (compacting deleted FIDs)
         for d in &plan.dir_writes {
             let (dir_v, dir_uid) = identities[&d.node_id];
             let (parent_v, parent_uid) = *identities.get(&d.parent_node_id).ok_or_else(|| {
@@ -1617,6 +1960,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                 let fid_stream = encode_fid_stream(&fids, tag_serial, Some(dir_v), 0)?;
                 let phys = cur_phys_lbn;
                 cur_phys_lbn += 1;
+                planned_sectors += 1;
                 let sec = build_efe_sector(
                     tag_serial,
                     dir_v,
@@ -1635,14 +1979,18 @@ impl<D: OpticalDevice> UdfVolume<D> {
                 let fid_start_phys = cur_phys_lbn;
                 let fid_stream = encode_fid_stream(&fids, tag_serial, None, fid_start_phys)?;
                 let fid_sectors = fid_stream.len().div_ceil(SECTOR_SIZE);
+                let mut dir_secs = Vec::with_capacity(fid_sectors);
                 for i in 0..fid_sectors {
                     let mut sec = [0u8; SECTOR_SIZE];
                     let s = i * SECTOR_SIZE;
                     let e = (s + SECTOR_SIZE).min(fid_stream.len());
                     sec[..e - s].copy_from_slice(&fid_stream[s..e]);
-                    out_sectors.push(sec);
-                    cur_phys_lbn += 1;
+                    dir_secs.push(sec);
                 }
+                segments.push(BurnSegment::Sectors(dir_secs));
+                cur_phys_lbn += fid_sectors as u32;
+                planned_sectors += fid_sectors;
+
                 let ad = LongAd::new_recorded(
                     fid_stream.len() as u32,
                     fid_start_phys,
@@ -1653,6 +2001,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
 
                 let phys = cur_phys_lbn;
                 cur_phys_lbn += 1;
+                planned_sectors += 1;
                 let sec = build_efe_sector(
                     tag_serial,
                     dir_v,
@@ -1669,7 +2018,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
                 (sec, phys)
             };
 
-            out_sectors.push(efe_sec);
+            segments.push(BurnSegment::Sector(efe_sec));
             if (dir_v as usize) >= new_vat.entries.len() {
                 return Err(UdfError::InvalidUdf(format!(
                     "Dir virtual LBN {dir_v} out of VAT bounds"
@@ -1698,39 +2047,136 @@ impl<D: OpticalDevice> UdfVolume<D> {
         // 4. DVD 16-sector ECC pre-VAT alignment
         if cfg.current_profile.is_dvd() {
             let vat_sec_count = vat_sector_count(&new_vat);
-            let end_lba = nwa_abs as usize + out_sectors.len() + vat_sec_count;
+            let end_lba = nwa_abs as usize + planned_sectors + vat_sec_count;
             let rem = end_lba % 16;
             if rem != 0 {
                 let pad = 16 - rem;
-                out_sectors.resize(out_sectors.len() + pad, [0u8; SECTOR_SIZE]);
+                segments.push(BurnSegment::ZeroSectors(pad));
                 cur_phys_lbn += pad as u32;
+                planned_sectors += pad;
             }
         }
 
-        // 5. Emit VAT at tail
+        // 5. Plan VAT at tail
         let (vat_secs, new_vat_icb_phys_lbn) =
             build_vat_sectors(&new_vat, cur_phys_lbn, tag_serial, now_ts);
-        out_sectors.extend(vat_secs);
+        planned_sectors += vat_secs.len();
+        segments.push(BurnSegment::Sectors(vat_secs));
 
         // 6. Hard pre-flight WORM space check BEFORE touching the drive!
-        if out_sectors.len() > track.free_blocks as usize {
+        if planned_sectors > track.free_blocks as usize {
             return Err(UdfError::NoSpace {
-                needed_sectors: out_sectors.len() as u32,
+                needed_sectors: planned_sectors as u32,
                 free_sectors: track.free_blocks,
             });
         }
 
+        // Phase 2: Streaming sequential burn in 64 KiB chunks (constant O(1) RAM regardless of DVD size!)
         self.device
             .set_write_params_incremental(cfg.current_profile)?;
 
-        let mut flat = Vec::with_capacity(out_sectors.len() * SECTOR_SIZE);
-        for s in &out_sectors {
-            flat.extend_from_slice(s);
-        }
+        let total_burn_bytes = (planned_sectors as u64) * (SECTOR_SIZE as u64);
         if let Some(p) = self.device.progress() {
-            p.begin("正在顺序刻录数据与 VAT...", flat.len() as u64);
+            p.begin("正在流式顺序刻录数据与 VAT...", total_burn_bytes);
         }
-        self.device.write_sectors(nwa_abs, &flat)?;
+
+        struct StreamBurner {
+            cur_lba: u32,
+            buf: Vec<u8>,
+        }
+        impl StreamBurner {
+            const CHUNK_BYTES: usize = MAX_TRANSFER_SECTORS * SECTOR_SIZE;
+            fn new(start_lba: u32) -> Self {
+                Self {
+                    cur_lba: start_lba,
+                    buf: Vec::with_capacity(Self::CHUNK_BYTES),
+                }
+            }
+            fn push_bytes<Dev: OpticalDevice>(&mut self, dev: &mut Dev, mut data: &[u8]) -> Result<()> {
+                while !data.is_empty() {
+                    let space = Self::CHUNK_BYTES - self.buf.len();
+                    let take = data.len().min(space);
+                    self.buf.extend_from_slice(&data[..take]);
+                    data = &data[take..];
+                    if self.buf.len() == Self::CHUNK_BYTES {
+                        dev.write_sectors(self.cur_lba, &self.buf)?;
+                        self.cur_lba += MAX_TRANSFER_SECTORS as u32;
+                        self.buf.clear();
+                    }
+                }
+                Ok(())
+            }
+            fn push_zero_bytes<Dev: OpticalDevice>(&mut self, dev: &mut Dev, mut count: usize) -> Result<()> {
+                const ZEROS: [u8; SECTOR_SIZE] = [0u8; SECTOR_SIZE];
+                while count > 0 {
+                    let take = count.min(SECTOR_SIZE);
+                    self.push_bytes(dev, &ZEROS[..take])?;
+                    count -= take;
+                }
+                Ok(())
+            }
+            fn push_file<Dev: OpticalDevice>(&mut self, dev: &mut Dev, path: &Path, expected_len: u64) -> Result<()> {
+                let mut fh = File::open(path).map_err(macudf_mmc::MmcError::Io)?;
+                let mut io_buf = vec![0u8; Self::CHUNK_BYTES];
+                let mut remaining = expected_len;
+                while remaining > 0 {
+                    let want = (remaining as usize).min(io_buf.len());
+                    let n = fh.read(&mut io_buf[..want]).map_err(macudf_mmc::MmcError::Io)?;
+                    if n == 0 {
+                        return Err(UdfError::InvalidUdf(format!(
+                            "Staged file {} truncated mid-burn (expected {} bytes)",
+                            path.display(),
+                            expected_len
+                        )));
+                    }
+                    self.push_bytes(dev, &io_buf[..n])?;
+                    remaining -= n as u64;
+                }
+                let rem_in_sec = (expected_len as usize) % SECTOR_SIZE;
+                if rem_in_sec != 0 {
+                    self.push_zero_bytes(dev, SECTOR_SIZE - rem_in_sec)?;
+                }
+                Ok(())
+            }
+            fn flush<Dev: OpticalDevice>(&mut self, dev: &mut Dev) -> Result<()> {
+                if !self.buf.is_empty() {
+                    debug_assert_eq!(self.buf.len() % SECTOR_SIZE, 0);
+                    let secs = (self.buf.len() / SECTOR_SIZE) as u32;
+                    dev.write_sectors(self.cur_lba, &self.buf)?;
+                    self.cur_lba += secs;
+                    self.buf.clear();
+                }
+                Ok(())
+            }
+        }
+
+        let mut burner = StreamBurner::new(nwa_abs);
+        for seg in segments {
+            match seg {
+                BurnSegment::Sector(s) => burner.push_bytes(&mut self.device, &s)?,
+                BurnSegment::Sectors(list) => {
+                    for s in list {
+                        burner.push_bytes(&mut self.device, &s)?;
+                    }
+                }
+                BurnSegment::MemoryData(data) => {
+                    let rem = data.len() % SECTOR_SIZE;
+                    burner.push_bytes(&mut self.device, &data)?;
+                    if rem != 0 {
+                        burner.push_zero_bytes(&mut self.device, SECTOR_SIZE - rem)?;
+                    }
+                }
+                BurnSegment::FileData { path, len } => {
+                    burner.push_file(&mut self.device, &path, len)?;
+                }
+                BurnSegment::ZeroSectors(n) => {
+                    burner.push_zero_bytes(&mut self.device, n * SECTOR_SIZE)?;
+                }
+            }
+        }
+        burner.flush(&mut self.device)?;
+        debug_assert_eq!(burner.cur_lba, nwa_abs + planned_sectors as u32);
+
         if let Some(p) = self.device.progress() {
             p.set_phase("正在刷新光驱缓存...");
         }
@@ -1742,6 +2188,7 @@ impl<D: OpticalDevice> UdfVolume<D> {
         self.vat = Some(new_vat);
         self.vat_icb_phys_lbn = Some(new_vat_icb_phys_lbn);
         self.next_unique_id = next_uid;
+        self.recovered_from_interrupted_burn = false;
 
         let ops_committed = plan.file_writes.len() + plan.dir_writes.len() + freed_count;
         Ok(TreeCommitOutcome {

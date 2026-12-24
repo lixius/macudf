@@ -1,11 +1,14 @@
-use std::collections::VecDeque;
-use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -18,10 +21,75 @@ use macudf_mount::{
     register_fskit_extension,
 };
 use macudf_udf::UdfVolume;
-use macudf_vfs::OverlayFs;
+use macudf_vfs::{OverlayFs, SyncReport};
 
 #[cfg(target_os = "macos")]
 use macudf_mmc::{MacOpticalTransport, MmcDrive, OpticalMountBlocker, list_drives};
+
+const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_CLIENTS: usize = 32;
+
+static DAEMON_SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_daemon_signal(_sig: i32) {
+    DAEMON_SIGNAL_STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_daemon_signal_handlers() {
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    DAEMON_SIGNAL_STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        signal(2, handle_daemon_signal);  // SIGINT
+        signal(15, handle_daemon_signal); // SIGTERM
+    }
+}
+
+/// Acquire an exclusive non-blocking POSIX `flock` so a second daemon instance can never
+/// unlink a live daemon's socket or steal optical drive ownership.
+fn acquire_daemon_lock(socket_path: &Path) -> Result<File, Box<dyn std::error::Error>> {
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    let lock_path = socket_path.with_extension("lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc != 0 {
+        return Err(format!(
+            "Another macudf daemon is already running (lock held on {})",
+            lock_path.display()
+        )
+        .into());
+    }
+    Ok(file)
+}
+
+fn default_staging_root() -> PathBuf {
+    if let Ok(home) = env::var("HOME") {
+        let dir = PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("MacUDF")
+            .join("staging");
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            return dir;
+        }
+    }
+    let fallback = env::temp_dir().join("macudf-staging");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
 
 /// Type-erased wrapper so the daemon can hold either a physical macOS optical drive or a mock image.
 pub enum AnyDevice {
@@ -80,7 +148,10 @@ impl OpticalDevice for AnyDevice {
             Self::Mock(d) => d.read_write_params(),
         }
     }
-    fn set_write_params_incremental(&mut self, media: macudf_mmc::MediaProfile) -> macudf_mmc::Result<()> {
+    fn set_write_params_incremental(
+        &mut self,
+        media: macudf_mmc::MediaProfile,
+    ) -> macudf_mmc::Result<()> {
         match self {
             #[cfg(target_os = "macos")]
             Self::Physical(d) => d.set_write_params_incremental(media),
@@ -245,6 +316,8 @@ struct ActiveMountState {
     mounted: MountedVolume<AnyDevice>,
     drive_name: String,
     media_profile: String,
+    physical_entry_id: Option<u64>,
+    disconnect_warned: bool,
     auto_sync_secs: u64,
     is_syncing: bool,
     is_unmounting: bool,
@@ -258,12 +331,15 @@ struct DetectedBlankInfo {
 
 struct DaemonState {
     mount_root: PathBuf,
+    staging_root: PathBuf,
     active: Option<ActiveMountState>,
     mount_in_progress: bool,
     auto_mount: bool,
     last_media_sig: Option<String>,
     detected_blank: Option<DetectedBlankInfo>,
     progress: Arc<BurnProgress>,
+    #[cfg(target_os = "macos")]
+    mount_blocker: Option<Arc<OpticalMountBlocker>>,
     logs: VecDeque<String>,
     last_error: Option<String>,
 }
@@ -279,7 +355,299 @@ impl DaemonState {
     }
 }
 
-/// Minimal zero-dependency JSON escaping & field extraction helpers for the control socket.
+/// Lock `DaemonState` safely (logs/status metadata recovers cleanly if ever poisoned).
+fn lock_state(m: &Mutex<DaemonState>) -> MutexGuard<'_, DaemonState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Execute 3-phase lock-free streaming sync against `fs_arc`:
+/// Phase 1 (brief lock): freeze snapshot & take `UdfVolume`
+/// Phase 2 (NO lock!):   stream 64 KiB chunks to optical laser
+/// Phase 3 (brief lock): restore `UdfVolume` & promote only unmodified nodes
+///
+/// Fails closed if `Mutex<OverlayFs>` is poisoned (never burns potentially corrupted state).
+fn run_lock_free_sync(fs_arc: &Arc<Mutex<OverlayFs<AnyDevice>>>) -> Result<SyncReport, String> {
+    let prepared = {
+        let mut guard = fs_arc.lock().map_err(|_| {
+            "文件系统锁异常中毒，已中止刻录以保护一次写入光盘（暂存文件仍保留在磁盘）".to_string()
+        })?;
+        match guard.prepare_sync() {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                let vi = guard.volume_info();
+                return Ok(SyncReport {
+                    ops_committed: 0,
+                    bytes_written: 0,
+                    new_vat_lba: vi.vat_icb_lba,
+                    new_nwa: vi.next_writable_address,
+                    free_blocks: vi.free_blocks,
+                });
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+
+    // Phase 2 runs completely WITHOUT holding `fs_arc` mutex!
+    let completed = prepared.execute();
+
+    // Phase 3: re-acquire `fs_arc` and commit / restore
+    let mut guard = fs_arc.lock().map_err(|_| {
+        "文件系统锁在刻录返回后异常中毒，暂存目录已保留".to_string()
+    })?;
+    guard.finish_sync(completed).map_err(|e| e.to_string())
+}
+
+// --- Zero-dependency RFC 8259 recursive-descent JSON object parser ---
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(i64),
+    Str(String),
+    Array,
+    Object(HashMap<String, JsonVal>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            bytes: s.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonVal> {
+        if depth > 32 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(depth + 1).map(JsonVal::Object),
+            b'[' => {
+                self.skip_array(depth + 1)?;
+                Some(JsonVal::Array)
+            }
+            b'"' => self.parse_string().map(JsonVal::Str),
+            b't' => {
+                if self.bytes[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Some(JsonVal::Bool(true))
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.bytes[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Some(JsonVal::Bool(false))
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.bytes[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Some(JsonVal::Null)
+                } else {
+                    None
+                }
+            }
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonVal::Num),
+            _ => None,
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<HashMap<String, JsonVal>> {
+        self.skip_ws();
+        if self.peek()? != b'{' {
+            return None;
+        }
+        self.pos += 1;
+        let mut map = HashMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(map);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek()? != b':' {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(map);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn skip_array(&mut self, depth: usize) -> Option<()> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(());
+        }
+        loop {
+            let _ = self.parse_value(depth)?;
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+                        let code = u16::from_str_radix(hex, 16).ok()?;
+                        self.pos += 4;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
+                        {
+                            let hex2 =
+                                std::str::from_utf8(self.bytes.get(self.pos + 2..self.pos + 6)?)
+                                    .ok()?;
+                            let low = u16::from_str_radix(hex2, 16).ok()?;
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                self.pos += 6;
+                                let cp = 0x10000
+                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                continue;
+                            }
+                        }
+                        out.push(char::from_u32(code as u32).unwrap_or('\u{FFFD}'));
+                    }
+                    _ => return None,
+                }
+            } else if b < 0x20 {
+                return None;
+            } else {
+                // Consume valid UTF-8 sequence
+                let rest = std::str::from_utf8(&self.bytes[self.pos..]).ok()?;
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<i64> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        if let Ok(i) = s.parse::<i64>() {
+            Some(i)
+        } else {
+            s.parse::<f64>().ok().map(|f| f as i64)
+        }
+    }
+}
+
+struct JsonRequest(HashMap<String, JsonVal>);
+
+impl JsonRequest {
+    fn parse(line: &str) -> Option<Self> {
+        let mut p = JsonParser::new(line);
+        let obj = p.parse_object(0)?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return None;
+        }
+        Some(Self(obj))
+    }
+
+    fn get_str(&self, key: &str) -> Option<String> {
+        match self.0.get(key) {
+            Some(JsonVal::Str(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn get_u64(&self, key: &str) -> Option<u64> {
+        match self.0.get(key) {
+            Some(JsonVal::Num(n)) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.0.get(key) {
+            Some(JsonVal::Bool(b)) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -296,63 +664,6 @@ fn json_escape(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn json_get_str(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = line.find(&needle)?;
-    let rest = &line[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let mut chars = after[1..].chars();
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => {
-                if let Some(esc) = chars.next() {
-                    match esc {
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        other => out.push(other),
-                    }
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    None
-}
-
-fn json_get_u64(line: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = line.find(&needle)?;
-    let rest = &line[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    num_str.parse().ok()
-}
-
-fn json_get_bool(line: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let pos = line.find(&needle)?;
-    let rest = &line[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if after.starts_with("true") {
-        Some(true)
-    } else if after.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
 }
 
 fn parse_backend_choice(s: Option<&str>) -> MountBackendChoice {
@@ -387,9 +698,6 @@ fn sanitize_mount_dir_name(label: &str) -> String {
     }
 }
 
-/// Pick a fresh, non-existent mountpoint directory inside `mount_root` by inspecting only
-/// `read_dir` entry names (NEVER calling `stat()`/`mkdir()` on an existing directory that may be
-/// wedged by a stale macOS kernel/FSKit vnode lock).
 fn pick_fresh_mountpoint(mount_root: &Path, label: &str) -> PathBuf {
     let base = sanitize_mount_dir_name(label);
     let mut existing = std::collections::HashSet::new();
@@ -441,9 +749,6 @@ fn build_status_json(state: &mut DaemonState) -> String {
     drives_json.push(']');
 
     let active_json = if let Some(ref mut act) = state.active {
-        // Use non-blocking `try_lock()` so status polling NEVER stalls behind an active burn!
-        // During long syncs, live BurnProgress still updates every poll while volume stats use
-        // the latest cached snapshot.
         if let Ok(fs_guard) = act.mounted.fs().try_lock() {
             act.cached_snapshot = CachedMountSnapshot::from_overlay(&fs_guard);
         }
@@ -516,47 +821,76 @@ fn build_status_json(state: &mut DaemonState) -> String {
     )
 }
 
+fn graceful_shutdown_active(state_arc: &Arc<Mutex<DaemonState>>) {
+    let active = {
+        let mut guard = lock_state(state_arc);
+        guard.active.take()
+    };
+    if let Some(mut act) = active {
+        let fs_arc = Arc::clone(act.mounted.fs());
+        if let Ok(mut fsg) = fs_arc.lock() {
+            fsg.set_draining(true);
+        }
+        let sync_res = run_lock_free_sync(&fs_arc);
+        if let Err(ref e) = sync_res {
+            let staging = fs_arc
+                .lock()
+                .map(|g| g.staging_dir().display().to_string())
+                .unwrap_or_else(|_| "(unknown)".into());
+            eprintln!(
+                "[macudf-daemon] WARNING: sync failed on shutdown ({e}); uncommitted staging files preserved at {staging}"
+            );
+        }
+        if let Ok(mut fsg) = fs_arc.lock() {
+            fsg.set_prevent_medium_removal(false);
+        }
+        let _ = act.mounted.unmount();
+        drop(act);
+    }
+}
+
 fn handle_command(
     line: &str,
     state_arc: &Arc<Mutex<DaemonState>>,
     shutdown_flag: &Arc<AtomicBool>,
 ) -> String {
-    let cmd = json_get_str(line, "cmd").unwrap_or_default();
+    let Some(req) = JsonRequest::parse(line) else {
+        return "{\"ok\":false,\"error\":\"Invalid JSON request\"}".into();
+    };
+    let cmd = req.get_str("cmd").unwrap_or_default();
     match cmd.as_str() {
         "status" => {
-            let mut guard = state_arc.lock().unwrap();
+            let mut guard = lock_state(state_arc);
             build_status_json(&mut guard)
         }
         "refresh_macfuse" => {
             invalidate_macfuse5_cache();
-            let mut guard = state_arc.lock().unwrap();
+            let mut guard = lock_state(state_arc);
             build_status_json(&mut guard)
         }
-        "register_macfuse" => {
-            match register_fskit_extension() {
-                Ok(output) => {
-                    let mut guard = state_arc.lock().unwrap();
-                    guard.last_error = None;
-                    if output.is_empty() {
-                        guard.log("macFUSE 5 FSKit 扩展注册命令执行成功");
-                    } else {
-                        guard.log(format!("macFUSE 5 注册输出: {output}"));
-                    }
-                    build_status_json(&mut guard)
+        "register_macfuse" => match register_fskit_extension() {
+            Ok(output) => {
+                let mut guard = lock_state(state_arc);
+                guard.last_error = None;
+                if output.is_empty() {
+                    guard.log("macFUSE 5 FSKit 扩展注册命令执行成功");
+                } else {
+                    guard.log(format!("macFUSE 5 注册输出: {output}"));
                 }
-                Err(e) => {
-                    let mut guard = state_arc.lock().unwrap();
-                    guard.last_error = Some(e.to_string());
-                    guard.log(format!("macFUSE 5 注册失败: {e}"));
-                    format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))
-                }
+                build_status_json(&mut guard)
             }
-        }
+            Err(e) => {
+                let mut guard = lock_state(state_arc);
+                guard.last_error = Some(e.to_string());
+                guard.log(format!("macFUSE 5 注册失败: {e}"));
+                format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))
+            }
+        },
         "probe_drive" => {
-            let idx = json_get_u64(line, "drive_index").unwrap_or(0) as usize;
+            let idx = req.get_u64("drive_index").unwrap_or(0) as usize;
             #[cfg(target_os = "macos")]
             {
-                let guard = state_arc.lock().unwrap();
+                let guard = lock_state(state_arc);
                 if guard.active.is_some() {
                     return "{\"ok\":false,\"error\":\"Drive is currently mounted; inspect active status instead\"}".into();
                 }
@@ -564,7 +898,9 @@ fn handle_command(
 
                 let drives = match list_drives() {
                     Ok(d) => d,
-                    Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string())),
+                    Err(e) => {
+                        return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()));
+                    }
                 };
                 let Some(d) = drives.get(idx) else {
                     return "{\"ok\":false,\"error\":\"No optical drive found\"}".into();
@@ -609,45 +945,56 @@ fn handle_command(
             }
         }
         "set_auto_mount" => {
-            let enabled = json_get_bool(line, "enabled").unwrap_or(true);
-            let mut guard = state_arc.lock().unwrap();
+            let enabled = req.get_bool("enabled").unwrap_or(true);
+            let mut guard = lock_state(state_arc);
             guard.auto_mount = enabled;
+            #[cfg(target_os = "macos")]
+            if let Some(ref blocker) = guard.mount_blocker {
+                blocker.set_enabled(enabled);
+                if enabled {
+                    blocker.clear_allowlist();
+                }
+            }
             guard.log(if enabled {
                 "已开启插盘自动挂载"
             } else {
-                "已关闭插盘自动挂载"
+                "已关闭插盘自动挂载（系统光盘挂载拦截已暂停）"
             });
             build_status_json(&mut guard)
         }
         "format" => {
-            let idx = json_get_u64(line, "drive_index").unwrap_or(0) as usize;
-            let label = json_get_str(line, "label").unwrap_or_else(|| "MACUDF_DISC".into());
+            let idx = req.get_u64("drive_index").unwrap_or(0) as usize;
+            let label = req.get_str("label").unwrap_or_else(|| "MACUDF_DISC".into());
             #[cfg(target_os = "macos")]
             {
                 let progress = {
-                    let guard = state_arc.lock().unwrap();
-                    if guard.active.is_some() {
+                    let guard = lock_state(state_arc);
+                    if guard.active.is_some() || guard.mount_in_progress {
                         return "{\"ok\":false,\"error\":\"Unmount active disc before formatting\"}".into();
                     }
                     Arc::clone(&guard.progress)
                 };
                 let drives = match list_drives() {
                     Ok(d) => d,
-                    Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string())),
+                    Err(e) => {
+                        return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()));
+                    }
                 };
                 let Some(d) = drives.get(idx) else {
                     return "{\"ok\":false,\"error\":\"Drive index not found\"}".into();
                 };
                 let mut drv = match MacOpticalTransport::open_drive(d.registry_entry_id, true) {
                     Ok(drv) => drv,
-                    Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string())),
+                    Err(e) => {
+                        return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()));
+                    }
                 };
                 drv.set_progress(Some(Arc::clone(&progress)));
                 let fmt_res = UdfVolume::format_blank(drv, &label);
                 progress.clear();
                 match fmt_res {
                     Ok(_) => {
-                        let mut guard = state_arc.lock().unwrap();
+                        let mut guard = lock_state(state_arc);
                         guard.last_error = None;
                         guard.detected_blank = None;
                         guard.last_media_sig = None;
@@ -655,7 +1002,7 @@ fn handle_command(
                         "{\"ok\":true}".into()
                     }
                     Err(e) => {
-                        let mut guard = state_arc.lock().unwrap();
+                        let mut guard = lock_state(state_arc);
                         guard.last_error = Some(e.to_string());
                         guard.log(format!("Format failed: {e}"));
                         format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))
@@ -669,83 +1016,102 @@ fn handle_command(
             }
         }
         "mount" | "mount_image" => {
-            let backend_str = json_get_str(line, "backend");
+            let backend_str = req.get_str("backend");
             let choice = parse_backend_choice(backend_str.as_deref());
-            let auto_sync_secs = json_get_u64(line, "auto_sync_secs").unwrap_or(8);
+            let auto_sync_secs = req.get_u64("auto_sync_secs").unwrap_or(8);
 
-            let (mount_root, progress) = {
-                let mut guard = state_arc.lock().unwrap();
+            let (mount_root, staging_root, progress) = {
+                let mut guard = lock_state(state_arc);
                 if guard.active.is_some() || guard.mount_in_progress {
                     return "{\"ok\":false,\"error\":\"A disc is already mounted or mounting\"}".into();
                 }
                 guard.mount_in_progress = true;
-                (guard.mount_root.clone(), Arc::clone(&guard.progress))
+                (
+                    guard.mount_root.clone(),
+                    guard.staging_root.clone(),
+                    Arc::clone(&guard.progress),
+                )
             };
 
             struct MountInProgressReset<'a>(&'a Arc<Mutex<DaemonState>>);
             impl Drop for MountInProgressReset<'_> {
                 fn drop(&mut self) {
-                    if let Ok(mut g) = self.0.lock() {
-                        g.mount_in_progress = false;
-                    }
+                    let mut g = lock_state(self.0);
+                    g.mount_in_progress = false;
                 }
             }
             let _mount_guard = MountInProgressReset(state_arc);
 
-            let open_res: Result<(AnyDevice, String, String), String> = if cmd == "mount_image" {
-                let path = match json_get_str(line, "image_path") {
-                    Some(p) => PathBuf::from(p),
-                    None => return "{\"ok\":false,\"error\":\"missing image_path\"}".into(),
-                };
-                let media = json_get_str(line, "media").unwrap_or_else(|| "dvdr".into());
-                let (kind, cap) = if media == "cdr" {
-                    (MockMediaKind::CdR { linking_gap: false }, CDR_700M_SECTORS)
-                } else {
-                    (MockMediaKind::DvdR { ecc_pad: true }, DVDR_4G7_SECTORS)
-                };
-                MockOpticalDevice::open_file(&path, kind, cap)
-                    .map(|m| {
-                        let prof = kind.profile().to_string();
-                        (AnyDevice::Mock(m), format!("Mock Image ({})", path.display()), prof)
-                    })
-                    .map_err(|e| e.to_string())
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    let idx = json_get_u64(line, "drive_index").unwrap_or(0) as usize;
-                    let drives = match list_drives() {
-                        Ok(d) => d,
-                        Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string())),
+            let open_res: Result<(AnyDevice, String, String, Option<u64>), String> =
+                if cmd == "mount_image" {
+                    let path = match req.get_str("image_path") {
+                        Some(p) => PathBuf::from(p),
+                        None => return "{\"ok\":false,\"error\":\"missing image_path\"}".into(),
                     };
-                    let Some(d) = drives.get(idx) else {
-                        return "{\"ok\":false,\"error\":\"Optical drive not found\"}".into();
+                    let media = req.get_str("media").unwrap_or_else(|| "dvdr".into());
+                    let (kind, cap) = if media == "cdr" {
+                        (MockMediaKind::CdR { linking_gap: false }, CDR_700M_SECTORS)
+                    } else {
+                        (MockMediaKind::DvdR { ecc_pad: true }, DVDR_4G7_SECTORS)
                     };
-                    let name = format!("{} {}", d.vendor, d.product).trim().to_string();
-                    match MacOpticalTransport::open_drive(d.registry_entry_id, true) {
-                        Ok(mut drv) => {
-                            let prof = drv
-                                .get_configuration()
-                                .map(|c| c.current_profile.to_string())
-                                .unwrap_or_else(|_| "Optical".into());
-                            Ok((
-                                AnyDevice::Physical(drv),
-                                if name.is_empty() { "Optical Drive".into() } else { name },
+                    MockOpticalDevice::open_file(&path, kind, cap)
+                        .map(|m| {
+                            let prof = kind.profile().to_string();
+                            (
+                                AnyDevice::Mock(m),
+                                format!("Mock Image ({})", path.display()),
                                 prof,
-                            ))
+                                None,
+                            )
+                        })
+                        .map_err(|e| e.to_string())
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let idx = req.get_u64("drive_index").unwrap_or(0) as usize;
+                        let drives = match list_drives() {
+                            Ok(d) => d,
+                            Err(e) => {
+                                return format!(
+                                    "{{\"ok\":false,\"error\":{}}}",
+                                    json_escape(&e.to_string())
+                                );
+                            }
+                        };
+                        let Some(d) = drives.get(idx) else {
+                            return "{\"ok\":false,\"error\":\"Optical drive not found\"}".into();
+                        };
+                        let name = format!("{} {}", d.vendor, d.product).trim().to_string();
+                        match MacOpticalTransport::open_drive(d.registry_entry_id, true) {
+                            Ok(mut drv) => {
+                                let prof = drv
+                                    .get_configuration()
+                                    .map(|c| c.current_profile.to_string())
+                                    .unwrap_or_else(|_| "Optical".into());
+                                Ok((
+                                    AnyDevice::Physical(drv),
+                                    if name.is_empty() {
+                                        "Optical Drive".into()
+                                    } else {
+                                        name
+                                    },
+                                    prof,
+                                    Some(d.registry_entry_id),
+                                ))
+                            }
+                            Err(e) => Err(e.to_string()),
                         }
-                        Err(e) => Err(e.to_string()),
                     }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    Err("Physical drive mount only supported on macOS".into())
-                }
-            };
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Err("Physical drive mount only supported on macOS".into())
+                    }
+                };
 
-            let (mut dev, drive_name, media_profile) = match open_res {
+            let (mut dev, drive_name, media_profile, physical_entry_id) = match open_res {
                 Ok(v) => v,
                 Err(e) => {
-                    let mut guard = state_arc.lock().unwrap();
+                    let mut guard = lock_state(state_arc);
                     guard.last_error = Some(e.clone());
                     guard.log(format!("Open failed: {e}"));
                     return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e));
@@ -756,21 +1122,26 @@ fn handle_command(
             let vol = match UdfVolume::open(dev) {
                 Ok(v) => v,
                 Err(e) => {
-                    let mut guard = state_arc.lock().unwrap();
+                    let mut guard = lock_state(state_arc);
                     guard.last_error = Some(e.to_string());
                     guard.log(format!("UDF open failed: {e}"));
                     return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()));
                 }
             };
 
-            let overlay = match OverlayFs::open(vol) {
+            let mut overlay = match OverlayFs::open_persistent(vol, &staging_root) {
                 Ok(o) => o,
                 Err(e) => {
-                    let mut guard = state_arc.lock().unwrap();
+                    let mut guard = lock_state(state_arc);
                     guard.last_error = Some(e.to_string());
                     return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()));
                 }
             };
+            if physical_entry_id.is_some() {
+                overlay.set_prevent_medium_removal(true);
+            }
+            let recovered_vat = overlay.volume_info().recovered_from_interrupted_burn;
+            let recovered_pending = overlay.recovered_pending_count();
             let label = overlay.volume_info().label.clone();
             let initial_snapshot = CachedMountSnapshot::from_overlay(&overlay);
             let mp = pick_fresh_mountpoint(&mount_root, &label);
@@ -780,9 +1151,8 @@ fn handle_command(
                 Ok(mounted) => {
                     let backend_desc = mounted.backend().to_string();
                     let fb = mounted.fallback_reason().map(|s| s.to_string());
-                    let mut guard = state_arc.lock().unwrap();
+                    let mut guard = lock_state(state_arc);
                     if guard.active.is_some() {
-                        // Defensive re-check: never silently drop an existing active mount!
                         let mut m = mounted;
                         let _ = m.unmount();
                         return "{\"ok\":false,\"error\":\"Another disc became mounted concurrently\"}".into();
@@ -798,10 +1168,20 @@ fn handle_command(
                             .map(|r| format!(" (fallback: {r})"))
                             .unwrap_or_default()
                     ));
+                    if recovered_vat {
+                        guard.log("警告：检测到上次刻录中断，已自动回滚到上一个完整 VAT 快照");
+                    }
+                    if recovered_pending > 0 {
+                        guard.log(format!(
+                            "已从上次未完成会话自动恢复 {recovered_pending} 项待刻录变更"
+                        ));
+                    }
                     guard.active = Some(ActiveMountState {
                         mounted,
                         drive_name,
                         media_profile,
+                        physical_entry_id,
+                        disconnect_warned: false,
                         auto_sync_secs,
                         is_syncing: false,
                         is_unmounting: false,
@@ -810,7 +1190,7 @@ fn handle_command(
                     build_status_json(&mut guard)
                 }
                 Err(e) => {
-                    let mut guard = state_arc.lock().unwrap();
+                    let mut guard = lock_state(state_arc);
                     guard.last_error = Some(e.to_string());
                     guard.log(format!("Mount failed: {e}"));
                     format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))
@@ -819,7 +1199,7 @@ fn handle_command(
         }
         "sync" => {
             let fs_arc = {
-                let mut guard = state_arc.lock().unwrap();
+                let mut guard = lock_state(state_arc);
                 let Some(ref mut act) = guard.active else {
                     return "{\"ok\":false,\"error\":\"No mounted disc\"}".into();
                 };
@@ -829,8 +1209,8 @@ fn handle_command(
                 act.is_syncing = true;
                 Arc::clone(act.mounted.fs())
             };
-            let sync_res = fs_arc.lock().unwrap().sync_to_disc();
-            let mut guard = state_arc.lock().unwrap();
+            let sync_res = run_lock_free_sync(&fs_arc);
+            let mut guard = lock_state(state_arc);
             if let Some(ref mut act) = guard.active {
                 act.is_syncing = false;
             }
@@ -848,15 +1228,15 @@ fn handle_command(
                     build_status_json(&mut guard)
                 }
                 Err(e) => {
-                    guard.last_error = Some(e.to_string());
+                    guard.last_error = Some(e.clone());
                     guard.log(format!("Sync failed: {e}"));
-                    format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))
+                    format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e))
                 }
             }
         }
         "set_auto_sync" => {
-            let secs = json_get_u64(line, "secs").unwrap_or(0);
-            let mut guard = state_arc.lock().unwrap();
+            let secs = req.get_u64("secs").unwrap_or(0);
+            let mut guard = lock_state(state_arc);
             if let Some(ref mut act) = guard.active {
                 act.auto_sync_secs = secs;
                 guard.log(if secs == 0 {
@@ -868,15 +1248,13 @@ fn handle_command(
             build_status_json(&mut guard)
         }
         "unmount" => {
-            let sync_first = json_get_bool(line, "sync_first").unwrap_or(true);
-            let close_session = json_get_bool(line, "close_session").unwrap_or(false);
-            let finalize = json_get_bool(line, "finalize").unwrap_or(false);
-            let eject = json_get_bool(line, "eject").unwrap_or(false);
+            let sync_first = req.get_bool("sync_first").unwrap_or(true);
+            let close_session = req.get_bool("close_session").unwrap_or(false);
+            let finalize = req.get_bool("finalize").unwrap_or(false);
+            let eject = req.get_bool("eject").unwrap_or(false);
 
-            // Step 1: Reserve unmount WITHOUT taking `active` yet, so a failed sync keeps the disc
-            // mounted and user staged files 100% intact!
             let (fs_arc, progress) = {
-                let mut guard = state_arc.lock().unwrap();
+                let mut guard = lock_state(state_arc);
                 let Some(ref mut act) = guard.active else {
                     return "{\"ok\":true}".into();
                 };
@@ -890,17 +1268,20 @@ fn handle_command(
                 (Arc::clone(act.mounted.fs()), Arc::clone(&guard.progress))
             };
 
-            // Step 2: Freeze new mutations while keeping the mountpoint live, then sync FIRST.
-            fs_arc.lock().unwrap().set_draining(true);
+            // Step 1: Freeze new mutations while keeping mount live, then run lock-free sync!
+            if let Ok(mut fsg) = fs_arc.lock() {
+                fsg.set_draining(true);
+            }
             if sync_first {
                 progress.set_phase("正在同步缓存到光盘...");
-                let sync_res = fs_arc.lock().unwrap().sync_to_disc();
+                let sync_res = run_lock_free_sync(&fs_arc);
                 if let Err(e) = sync_res {
-                    // Sync failed! Unfreeze so user can still read/copy staged files out of Finder!
-                    fs_arc.lock().unwrap().set_draining(false);
+                    if let Ok(mut fsg) = fs_arc.lock() {
+                        fsg.set_draining(false);
+                    }
                     progress.clear();
                     let err_msg = format!("同步到光盘失败，已中止卸载以保护未刻录数据：{e}");
-                    let mut guard = state_arc.lock().unwrap();
+                    let mut guard = lock_state(state_arc);
                     if let Some(ref mut act) = guard.active {
                         act.is_unmounting = false;
                         act.is_syncing = false;
@@ -911,10 +1292,9 @@ fn handle_command(
                 }
             }
 
-            // Step 3: All staged data is now safely committed on disc (or sync_first=false).
-            // Take `active`, unmount VFS cleanly, then close session / eject tray.
+            // Step 2: Data is committed cleanly. Take `active`, unmount VFS, release tray lock, close/eject.
             let active = {
-                let mut guard = state_arc.lock().unwrap();
+                let mut guard = lock_state(state_arc);
                 guard.active.take()
             };
             let Some(mut act) = active else {
@@ -926,24 +1306,30 @@ fn handle_command(
             let _ = act.mounted.unmount();
 
             let mut err_out = None;
-            if close_session || finalize || eject {
-                progress.set_phase(if close_session {
-                    "正在关闭会话并弹出光盘..."
-                } else {
-                    "正在弹出光盘..."
-                });
-                let mut fsg = fs_arc.lock().unwrap();
-                if let Err(e) = fsg.finish_eject(close_session, finalize, eject) {
-                    err_out = Some(e.to_string());
+            if let Ok(mut fsg) = fs_arc.lock() {
+                fsg.set_prevent_medium_removal(false);
+                if close_session || finalize || eject {
+                    progress.set_phase(if close_session {
+                        "正在关闭会话并弹出光盘..."
+                    } else {
+                        "正在弹出光盘..."
+                    });
+                    if let Err(e) = fsg.finish_eject(close_session, finalize, eject) {
+                        err_out = Some(e.to_string());
+                    }
                 }
             }
             drop(act);
             progress.clear();
 
-            let mut guard = state_arc.lock().unwrap();
+            let mut guard = lock_state(state_arc);
             if eject {
                 guard.last_media_sig = None;
                 guard.detected_blank = None;
+                #[cfg(target_os = "macos")]
+                if let Some(ref blocker) = guard.mount_blocker {
+                    blocker.clear_allowlist();
+                }
             }
             if let Some(e) = err_out {
                 guard.last_error = Some(e.clone());
@@ -957,24 +1343,7 @@ fn handle_command(
             build_status_json(&mut guard)
         }
         "shutdown" => {
-            let active = {
-                let mut guard = state_arc.lock().unwrap();
-                guard.active.take()
-            };
-            if let Some(mut act) = active {
-                let fs_arc = Arc::clone(act.mounted.fs());
-                fs_arc.lock().unwrap().set_draining(true);
-                let sync_res = fs_arc.lock().unwrap().sync_to_disc();
-                if let Err(ref e) = sync_res {
-                    let staging = fs_arc.lock().unwrap().staging_dir().display().to_string();
-                    eprintln!(
-                        "[macudf-daemon] WARNING: sync failed on shutdown ({e}); uncommitted staging files preserved at {staging}"
-                    );
-                }
-                let _ = act.mounted.unmount();
-                // If sync failed, OverlayFs::drop detects dirty state and preserves `staging_dir` on disk!
-                drop(act);
-            }
+            graceful_shutdown_active(state_arc);
             shutdown_flag.store(true, Ordering::SeqCst);
             "{\"ok\":true}".into()
         }
@@ -985,22 +1354,69 @@ fn handle_command(
     }
 }
 
+/// Read one newline-delimited UTF-8 line capped at `max_bytes` so a misbehaving local client
+/// cannot OOM the daemon with an unbounded line.
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC request line exceeds maximum allowed length",
+        ));
+    }
+    let s = String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(s))
+}
+
 fn handle_client(
     stream: UnixStream,
     state_arc: Arc<Mutex<DaemonState>>,
     shutdown_flag: Arc<AtomicBool>,
+    active_clients: Arc<AtomicUsize>,
 ) {
+    struct ClientDrop(Arc<AtomicUsize>);
+    impl Drop for ClientDrop {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _guard = ClientDrop(active_clients);
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     };
-    let reader = BufReader::new(stream);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else { break };
+    let mut reader = BufReader::new(stream);
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(_) => {
+                let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"IPC request too large or invalid\"}}");
+                break;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let resp = handle_command(&line, &state_arc, &shutdown_flag);
+        let resp = match catch_unwind(AssertUnwindSafe(|| {
+            handle_command(&line, &state_arc, &shutdown_flag)
+        })) {
+            Ok(r) => r,
+            Err(_) => {
+                let mut g = lock_state(&state_arc);
+                g.last_error = Some("后台引擎处理请求时发生内部异常，已拦截保护状态".into());
+                g.log("CRITICAL: recovered panic in client command handler");
+                "{\"ok\":false,\"error\":\"Internal daemon error (recovered safely)\"}".into()
+            }
+        };
         if writeln!(writer, "{resp}").is_err() {
             break;
         }
@@ -1012,32 +1428,39 @@ fn handle_client(
 }
 
 pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let _ = fs::remove_file(socket_path);
     fs::create_dir_all(mount_root)?;
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
-        // Restrict per-user socket directory when it is not a shared temp directory like /tmp
         if parent != Path::new("/tmp") && parent != Path::new("/private/tmp") {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
 
+    // Single-instance flock MUST succeed BEFORE removing any existing socket file!
+    let _instance_lock = acquire_daemon_lock(socket_path)?;
+    install_daemon_signal_handlers();
+
+    let _ = fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)?;
     let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
     listener.set_nonblocking(true)?;
 
     #[cfg(target_os = "macos")]
-    let _mount_blocker = OpticalMountBlocker::start();
+    let mount_blocker = OpticalMountBlocker::start().map(Arc::new);
 
+    let staging_root = default_staging_root();
     let shutdown = Arc::new(AtomicBool::new(false));
     let mut init_state = DaemonState {
         mount_root: mount_root.to_path_buf(),
+        staging_root,
         active: None,
         mount_in_progress: false,
         auto_mount: true,
         last_media_sig: None,
         detected_blank: None,
         progress: BurnProgress::new(),
+        #[cfg(target_os = "macos")]
+        mount_blocker,
         logs: VecDeque::new(),
         last_error: None,
     };
@@ -1048,20 +1471,19 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
     ));
     let state_arc = Arc::new(Mutex::new(init_state));
 
-    // Background idle auto-sync + disc-insertion auto-mount watcher thread
     let state_sync = Arc::clone(&state_arc);
     let shutdown_sync = Arc::clone(&shutdown);
     let sync_thread = thread::Builder::new()
         .name("macudf-autosync".into())
         .spawn(move || {
             let mut tick: u64 = 0;
-            while !shutdown_sync.load(Ordering::Relaxed) {
+            while !shutdown_sync.load(Ordering::Relaxed) && !DAEMON_SIGNAL_STOP.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_secs(1));
                 tick += 1;
 
-                // 1. Idle auto-sync for currently mounted disc (non-blocking `try_lock` on fs)
+                // 1. Idle auto-sync for currently mounted disc (lock-free streaming burn!)
                 let should_sync = {
-                    let mut guard = state_sync.lock().unwrap();
+                    let mut guard = lock_state(&state_sync);
                     if let Some(ref mut act) = guard.active {
                         if act.auto_sync_secs > 0 && !act.is_syncing && !act.is_unmounting {
                             if let Ok(fs_g) = act.mounted.fs().try_lock() {
@@ -1087,8 +1509,8 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                     }
                 };
                 if let Some(fs_arc) = should_sync {
-                    let res = fs_arc.lock().unwrap().sync_to_disc();
-                    let mut guard = state_sync.lock().unwrap();
+                    let res = run_lock_free_sync(&fs_arc);
+                    let mut guard = lock_state(&state_sync);
                     if let Some(ref mut act) = guard.active {
                         act.is_syncing = false;
                     }
@@ -1101,35 +1523,66 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                             ));
                         }
                         Err(e) => {
-                            guard.last_error = Some(e.to_string());
+                            guard.last_error = Some(e.clone());
                             guard.log(format!("Auto-sync error: {e}"));
                         }
                         _ => {}
                     }
                 }
 
-                // 2. Auto-detect / auto-mount newly inserted optical disc every 3 seconds
-                //    (probes via SCSI TEST UNIT READY even if macOS has not created a BSD IOMedia node yet,
-                //     which is common for brand-new blank CD-R/DVD-R or freshly formatted discs!)
+                // 2. USB optical drive hot-unplug monitor while mounted (IOKit registry check only)
                 #[cfg(target_os = "macos")]
                 if tick % 3 == 0 {
-                    let (check_auto, prev_sig, mount_root, progress) = {
-                        let g = state_sync.lock().unwrap();
+                    let mounted_entry_id = {
+                        let g = lock_state(&state_sync);
+                        g.active
+                            .as_ref()
+                            .filter(|a| !a.disconnect_warned)
+                            .and_then(|a| a.physical_entry_id)
+                    };
+                    if let Some(eid) = mounted_entry_id {
+                        if let Ok(drives) = list_drives() {
+                            if !drives.iter().any(|d| d.registry_entry_id == eid) {
+                                let mut g = lock_state(&state_sync);
+                                if let Some(ref mut act) = g.active {
+                                    act.disconnect_warned = true;
+                                }
+                                let msg = "检测到外置光驱已断开连接！请重新插回光驱或安全卸载（未刻录暂存文件已受保护）";
+                                g.last_error = Some(msg.into());
+                                g.log(msg);
+                            }
+                        }
+                    }
+                }
+
+                // 3. Auto-detect / auto-mount newly inserted optical disc every 3 seconds
+                #[cfg(target_os = "macos")]
+                if tick % 3 == 0 {
+                    let (check_auto, prev_sig, mount_root, staging_root, progress, blocker) = {
+                        let g = lock_state(&state_sync);
                         if g.active.is_some() || g.mount_in_progress {
-                            (false, None, g.mount_root.clone(), Arc::clone(&g.progress))
+                            (
+                                false,
+                                None,
+                                g.mount_root.clone(),
+                                g.staging_root.clone(),
+                                Arc::clone(&g.progress),
+                                g.mount_blocker.clone(),
+                            )
                         } else {
                             (
                                 g.auto_mount,
                                 g.last_media_sig.clone(),
                                 g.mount_root.clone(),
+                                g.staging_root.clone(),
                                 Arc::clone(&g.progress),
+                                g.mount_blocker.clone(),
                             )
                         }
                     };
                     if let Ok(drives) = list_drives() {
                         if let Some(d) = drives.first() {
                             if check_auto {
-                                // Only re-probe when drive has not been handled yet or its BSD node changed
                                 let sig = format!(
                                     "{:x}:{}",
                                     d.registry_entry_id,
@@ -1141,7 +1594,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                         MacOpticalTransport::open_drive(d.registry_entry_id, true)
                                     {
                                         if drv.test_unit_ready().is_ok() {
-                                            state_sync.lock().unwrap().last_media_sig = Some(sig);
+                                            lock_state(&state_sync).last_media_sig = Some(sig);
                                             let prof = drv
                                                 .get_configuration()
                                                 .map(|c| c.current_profile.to_string())
@@ -1155,7 +1608,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                                     .active_track_info()
                                                     .map(|t| t.free_blocks as u64 * SECTOR_SIZE as u64)
                                                     .unwrap_or(0);
-                                                let mut g = state_sync.lock().unwrap();
+                                                let mut g = lock_state(&state_sync);
                                                 g.detected_blank = Some(DetectedBlankInfo {
                                                     profile: prof.clone(),
                                                     free_bytes: free,
@@ -1166,94 +1619,146 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                                 let name = format!("{} {}", d.vendor, d.product)
                                                     .trim()
                                                     .to_string();
-                                                if let Ok(vol) = UdfVolume::open(AnyDevice::Physical(drv)) {
-                                                    if let Ok(overlay) = OverlayFs::open(vol) {
-                                                        let label = overlay.volume_info().label.clone();
-                                                        let init_snap = CachedMountSnapshot::from_overlay(&overlay);
-                                                        let mp = pick_fresh_mountpoint(&mount_root, &label);
-                                                        let fs_arc = Arc::new(Mutex::new(overlay));
-                                                        match MountedVolume::mount(
-                                                            fs_arc,
-                                                            &mp,
-                                                            &label,
-                                                            MountBackendChoice::Auto,
-                                                        ) {
-                                                            Ok(mounted) => {
-                                                                let bdesc = mounted.backend().to_string();
-                                                                let mut g = state_sync.lock().unwrap();
-                                                                if g.active.is_some() {
-                                                                    let mut m = mounted;
-                                                                    let _ = m.unmount();
-                                                                } else {
-                                                                    g.detected_blank = None;
-                                                                    g.last_error = None;
-                                                                    g.log(format!(
-                                                                        "插盘自动挂载 '{}' ({bdesc}) -> {}",
-                                                                        label,
-                                                                        mp.display()
-                                                                    ));
-                                                                    g.active = Some(ActiveMountState {
-                                                                        mounted,
-                                                                        drive_name: if name.is_empty() {
-                                                                            "Optical Drive".into()
-                                                                        } else {
-                                                                            name
-                                                                        },
-                                                                        media_profile: prof,
-                                                                        auto_sync_secs: 15,
-                                                                        is_syncing: false,
-                                                                        is_unmounting: false,
-                                                                        cached_snapshot: init_snap,
-                                                                    });
+                                                match UdfVolume::open(AnyDevice::Physical(drv)) {
+                                                    Ok(vol) => {
+                                                        if let Ok(mut overlay) =
+                                                            OverlayFs::open_persistent(vol, &staging_root)
+                                                        {
+                                                            overlay.set_prevent_medium_removal(true);
+                                                            let recovered_vat = overlay
+                                                                .volume_info()
+                                                                .recovered_from_interrupted_burn;
+                                                            let recovered_pending =
+                                                                overlay.recovered_pending_count();
+                                                            let label = overlay.volume_info().label.clone();
+                                                            let init_snap =
+                                                                CachedMountSnapshot::from_overlay(&overlay);
+                                                            let mp = pick_fresh_mountpoint(&mount_root, &label);
+                                                            let fs_arc = Arc::new(Mutex::new(overlay));
+                                                            match MountedVolume::mount(
+                                                                fs_arc,
+                                                                &mp,
+                                                                &label,
+                                                                MountBackendChoice::Auto,
+                                                            ) {
+                                                                Ok(mounted) => {
+                                                                    let bdesc = mounted.backend().to_string();
+                                                                    let mut g = lock_state(&state_sync);
+                                                                    if g.active.is_some() {
+                                                                        let mut m = mounted;
+                                                                        let _ = m.unmount();
+                                                                    } else {
+                                                                        g.detected_blank = None;
+                                                                        g.last_error = None;
+                                                                        g.log(format!(
+                                                                            "插盘自动挂载 '{}' ({bdesc}) -> {}",
+                                                                            label,
+                                                                            mp.display()
+                                                                        ));
+                                                                        if recovered_vat {
+                                                                            g.log("警告：检测到上次刻录中断，已自动回滚到上一个完整 VAT 快照");
+                                                                        }
+                                                                        if recovered_pending > 0 {
+                                                                            g.log(format!(
+                                                                                "已从上次未完成会话自动恢复 {recovered_pending} 项待刻录变更"
+                                                                            ));
+                                                                        }
+                                                                        g.active = Some(ActiveMountState {
+                                                                            mounted,
+                                                                            drive_name: if name.is_empty() {
+                                                                                "Optical Drive".into()
+                                                                            } else {
+                                                                                name
+                                                                            },
+                                                                            media_profile: prof,
+                                                                            physical_entry_id: Some(
+                                                                                d.registry_entry_id,
+                                                                            ),
+                                                                            disconnect_warned: false,
+                                                                            auto_sync_secs: 15,
+                                                                            is_syncing: false,
+                                                                            is_unmounting: false,
+                                                                            cached_snapshot: init_snap,
+                                                                        });
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    let mut g = lock_state(&state_sync);
+                                                                    g.last_error = Some(e.to_string());
+                                                                    g.log(format!("自动挂载失败: {e}"));
                                                                 }
                                                             }
-                                                            Err(e) => {
-                                                                let mut g = state_sync.lock().unwrap();
-                                                                g.last_error = Some(e.to_string());
-                                                                g.log(format!("自动挂载失败: {e}"));
-                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        // Not a UDF volume we manage (e.g. Audio CD / ISO-9660 / non-UDF disc):
+                                                        // `drv` was already dropped above, releasing exclusive SCSI access.
+                                                        // Hand the BSD disk right back to macOS DiskArbitration!
+                                                        let mut g = lock_state(&state_sync);
+                                                        g.log(format!(
+                                                            "光盘非可管理的 UDF 卷 ({e})，交还 macOS 系统挂载"
+                                                        ));
+                                                        if let (Some(b), Some(bsd)) =
+                                                            (&blocker, &d.bsd_name)
+                                                        {
+                                                            b.allow_and_mount_bsd(bsd);
                                                         }
                                                     }
                                                 }
                                             }
                                         } else {
-                                            // No disc in tray -> reset signature so next inserted disc triggers auto-mount!
-                                            let mut g = state_sync.lock().unwrap();
+                                            let mut g = lock_state(&state_sync);
                                             g.last_media_sig = None;
                                             g.detected_blank = None;
+                                            if let Some(ref b) = blocker {
+                                                b.clear_allowlist();
+                                            }
                                         }
                                     }
-                                } else if !d.has_media && d.bsd_name.is_none() {
-                                    // Periodically verify if disc was removed when no BSD node exists
-                                    if tick % 9 == 0 {
-                                        if let Ok(mut drv) =
-                                            MacOpticalTransport::open_drive(d.registry_entry_id, false)
-                                        {
-                                            if drv.test_unit_ready().is_err() {
-                                                let mut g = state_sync.lock().unwrap();
-                                                g.last_media_sig = None;
-                                                g.detected_blank = None;
+                                } else if !d.has_media && d.bsd_name.is_none() && tick % 9 == 0 {
+                                    if let Ok(mut drv) =
+                                        MacOpticalTransport::open_drive(d.registry_entry_id, false)
+                                    {
+                                        if drv.test_unit_ready().is_err() {
+                                            let mut g = lock_state(&state_sync);
+                                            g.last_media_sig = None;
+                                            g.detected_blank = None;
+                                            if let Some(ref b) = blocker {
+                                                b.clear_allowlist();
                                             }
                                         }
                                     }
                                 }
                             }
                         } else {
-                            let mut g = state_sync.lock().unwrap();
+                            let mut g = lock_state(&state_sync);
                             g.last_media_sig = None;
                             g.detected_blank = None;
+                            if let Some(ref b) = blocker {
+                                b.clear_allowlist();
+                            }
                         }
                     }
                 }
             }
         })?;
 
-    while !shutdown.load(Ordering::Relaxed) {
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    while !shutdown.load(Ordering::Relaxed) && !DAEMON_SIGNAL_STOP.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
+                if active_clients.load(Ordering::SeqCst) >= MAX_CONCURRENT_CLIENTS {
+                    let _ = writeln!(
+                        stream,
+                        "{{\"ok\":false,\"error\":\"Too many concurrent IPC clients\"}}"
+                    );
+                    continue;
+                }
+                active_clients.fetch_add(1, Ordering::SeqCst);
                 let st = Arc::clone(&state_arc);
                 let sh = Arc::clone(&shutdown);
-                let _ = thread::spawn(move || handle_client(stream, st, sh));
+                let ac = Arc::clone(&active_clients);
+                let _ = thread::spawn(move || handle_client(stream, st, sh, ac));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
@@ -1262,6 +1767,10 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
         }
     }
 
+    // Ensure SIGINT/SIGTERM also flushes staged data and unmounts cleanly!
+    shutdown.store(true, Ordering::SeqCst);
+    graceful_shutdown_active(&state_arc);
+
     let _ = sync_thread.join();
     let _ = fs::remove_file(socket_path);
     Ok(())
@@ -1269,7 +1778,8 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_mount_dir_name;
+    use super::{JsonRequest, read_bounded_line, sanitize_mount_dir_name};
+    use std::io::Cursor;
 
     #[test]
     fn sanitize_mount_dir_name_blocks_traversal_and_bundles() {
@@ -1280,5 +1790,33 @@ mod tests {
         assert_eq!(sanitize_mount_dir_name("Installer.pkg"), "Installer_pkg");
         assert_eq!(sanitize_mount_dir_name("../foo/bar:baz"), "foo_bar_baz");
         assert_eq!(sanitize_mount_dir_name("2026年备份-01"), "2026年备份-01");
+    }
+
+    #[test]
+    fn json_parser_ignores_embedded_keys_inside_string_values() {
+        // Previously substring `json_get_str(line, "cmd")` would wrongly see `"cmd":"shutdown"`
+        // embedded inside `"label"`!
+        let line = r#"{"label":"fake \"cmd\":\"shutdown\" disc","cmd":"format","drive_index":0,"enabled":true}"#;
+        let req = JsonRequest::parse(line).expect("valid JSON");
+        assert_eq!(req.get_str("cmd").as_deref(), Some("format"));
+        assert_eq!(
+            req.get_str("label").as_deref(),
+            Some("fake \"cmd\":\"shutdown\" disc")
+        );
+        assert_eq!(req.get_u64("drive_index"), Some(0));
+        assert_eq!(req.get_bool("enabled"), Some(true));
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_requests() {
+        let mut cur = Cursor::new(b"{\"cmd\":\"status\"}\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut cur, 1024).unwrap().as_deref(),
+            Some("{\"cmd\":\"status\"}\n")
+        );
+
+        let huge = format!("{}\n", "a".repeat(200));
+        let mut cur2 = Cursor::new(huge.into_bytes());
+        assert!(read_bounded_line(&mut cur2, 64).is_err());
     }
 }

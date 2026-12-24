@@ -62,10 +62,15 @@ int32_t macudf_exec_cdb(
 /* Release exclusive access and free handle. */
 void macudf_close_drive(MacScsiHandle *handle);
 
-/* Start/stop a DiskArbitration mount-approval blocker for optical media (CD/DVD/BD)
- * so macOS does not spawn `/sbin/mount_udf` on open/unclosed optical discs managed by MacUDF. */
+/* Start/stop a selective DiskArbitration mount-approval blocker for optical media (CD/DVD/BD):
+ * - Automatically allows Audio CDs (cddafs), ISO-9660 (cd9660), HFS/APFS/FAT/exFAT/NTFS discs
+ * - Can be toggled dynamically (disabled when auto-mount is turned off)
+ * - Supports allowlisting & handing back unmanaged discs (e.g. commercial DVD-Video) to macOS */
 typedef struct MacMountBlocker MacMountBlocker;
 MacMountBlocker *macudf_start_optical_mount_blocker(void);
+void macudf_blocker_set_enabled(MacMountBlocker *blocker, int32_t enabled);
+int32_t macudf_blocker_allow_and_mount_bsd(MacMountBlocker *blocker, const char *bsd_name);
+void macudf_blocker_clear_allowlist(MacMountBlocker *blocker);
 void macudf_stop_optical_mount_blocker(MacMountBlocker *blocker);
 
 #ifdef __cplusplus

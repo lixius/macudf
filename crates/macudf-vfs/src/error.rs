@@ -16,6 +16,7 @@ pub enum VfsError {
     PermissionDenied,
     ReadOnly,
     NoSpace,
+    Busy,
     Io(std::io::Error),
     Udf(UdfError),
 }
@@ -27,6 +28,7 @@ impl VfsError {
             Self::NotFound => 2,            // ENOENT
             Self::Io(_) => 5,               // EIO
             Self::PermissionDenied => 13,   // EACCES
+            Self::Busy => 16,               // EBUSY
             Self::AlreadyExists => 17,      // EEXIST
             Self::NotADirectory => 20,      // ENOTDIR
             Self::IsADirectory => 21,       // EISDIR
@@ -64,6 +66,7 @@ impl fmt::Display for VfsError {
             Self::PermissionDenied => write!(f, "Permission denied"),
             Self::ReadOnly => write!(f, "Read-only file system"),
             Self::NoSpace => write!(f, "No space left on device"),
+            Self::Busy => write!(f, "Optical drive is busy burning; retry shortly"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Udf(e) => write!(f, "UDF error: {e}"),
         }

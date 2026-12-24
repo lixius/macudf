@@ -8,14 +8,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use macudf_mmc::{OpticalDevice, SECTOR_SIZE};
 use macudf_udf::ecma167::UdfTimestamp;
 use macudf_udf::{
-    TreeCommitPlan, TreeDirChild, TreeDirWrite, TreeFileWrite, UdfError, UdfVolume, VolumeInfo,
-    validate_udf_filename,
+    TreeCommitOutcome, TreeCommitPlan, TreeDirChild, TreeDirWrite, TreeFileSource, TreeFileWrite,
+    UdfError, UdfVolume, VolumeInfo, validate_udf_filename,
 };
 
 use crate::error::{Result, VfsError};
 use crate::junk::is_macos_junk_name;
 
 pub const ROOT_INO: u64 = 1;
+
+const READ_CACHE_CHUNK_BYTES: usize = 64 * 1024;
+const READ_CACHE_MAX_CHUNKS: usize = 512; // 32 MiB hard memory cap
+const JOURNAL_FILENAME: &str = "pending_manifest.tsv";
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -85,10 +89,54 @@ pub struct SyncReport {
     pub free_blocks: u32,
 }
 
+/// Bounded 32 MiB in-memory LRU chunk cache for `OnDisc` range reads (64 KiB chunks).
+/// Eliminates both whole-file reads into RAM and unbounded `$TMPDIR` read-cache growth.
+struct ReadChunkCache {
+    tick: u64,
+    entries: HashMap<(u32, u64), (u64, Vec<u8>)>,
+}
+
+impl ReadChunkCache {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, v_lbn: u32, chunk_idx: u64) -> Option<&[u8]> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        self.entries.get_mut(&(v_lbn, chunk_idx)).map(|(last, buf)| {
+            *last = t;
+            buf.as_slice()
+        })
+    }
+
+    fn insert(&mut self, v_lbn: u32, chunk_idx: u64, data: Vec<u8>) {
+        if self.entries.len() >= READ_CACHE_MAX_CHUNKS && !self.entries.contains_key(&(v_lbn, chunk_idx)) {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert((v_lbn, chunk_idx), (self.tick, data));
+    }
+
+    fn invalidate_v_lbn(&mut self, v_lbn: u32) {
+        self.entries.retain(|&(v, _), _| v != v_lbn);
+    }
+}
+
 #[derive(Debug, Clone)]
 enum FileBacking {
-    /// Stored only on the optical disc (read via `origin_v_lbn` / `origin_disc_path` and lazily cached).
-    OnDisc { cached_file: Option<PathBuf> },
+    /// Stored only on the optical disc (range-read on demand through `ReadChunkCache`).
+    OnDisc,
     /// Stored in a local temp file inside `staging_dir` (staged write / CoW modified file).
     StagedFile(PathBuf),
     /// Ephemeral RAM-only macOS junk file (`.DS_Store`, `._*`, etc.) — never committed to disc.
@@ -114,6 +162,12 @@ struct VNode {
     ephemeral_root: bool,
     /// True if file payload was created or modified locally and must be burned on sync.
     content_dirty: bool,
+    /// Monotonic counter incremented on every content write/truncate so concurrent writes during
+    /// a lock-free background burn are never marked clean when that burn finishes!
+    content_version: u64,
+    /// True while the current `StagedFile` is hard-linked to an in-flight burn snapshot; any
+    /// concurrent mutation must CoW-fork to a new staging file before writing.
+    frozen_for_sync: bool,
     /// Directory children: name -> child ino.
     children: BTreeMap<String, u64>,
     /// File payload backing (for RegularFile).
@@ -126,6 +180,53 @@ struct CommittedDirState {
     children: BTreeMap<String, (u32, VFileType)>,
 }
 
+struct SyncSnapshot {
+    live_inos: Vec<u64>,
+    burned_paths: HashMap<u64, String>,
+    burned_kinds: HashMap<u64, VFileType>,
+    burned_versions: HashMap<u64, u64>,
+    burned_dir_parents: HashMap<u64, u64>,
+    burned_dir_children: HashMap<u64, Vec<(String, u64, VFileType)>>,
+    overwritten_v_lbns: Vec<u32>,
+    freed_v_lbns: Vec<u32>,
+    logical_change_count: usize,
+}
+
+/// Self-contained burn job prepared under `OverlayFs` lock (Phase 1) and executed completely
+/// WITHOUT holding `Mutex<OverlayFs>` (Phase 2), keeping Finder browsing/staging/status responsive!
+pub struct PreparedSync<D: OpticalDevice> {
+    volume: UdfVolume<D>,
+    plan: TreeCommitPlan,
+    snapshot: SyncSnapshot,
+    inflight_files: Vec<PathBuf>,
+}
+
+impl<D: OpticalDevice> PreparedSync<D> {
+    /// Execute the streaming optical burn with ZERO VFS locks held!
+    /// Always returns `CompletedSync<D>` carrying the `UdfVolume<D>` back to `OverlayFs::finish_sync`.
+    pub fn execute(mut self) -> CompletedSync<D> {
+        let res = (|| -> Result<(TreeCommitOutcome, VolumeInfo)> {
+            let outcome = self.volume.commit_tree(&self.plan)?;
+            let vol_info = self.volume.info()?;
+            Ok((outcome, vol_info))
+        })();
+        CompletedSync {
+            volume: self.volume,
+            result: res,
+            snapshot: self.snapshot,
+            inflight_files: self.inflight_files,
+        }
+    }
+}
+
+/// Result of Phase 2 (`PreparedSync::execute`), passed back to `OverlayFs::finish_sync` (Phase 3).
+pub struct CompletedSync<D: OpticalDevice> {
+    volume: UdfVolume<D>,
+    result: Result<(TreeCommitOutcome, VolumeInfo)>,
+    snapshot: SyncSnapshot,
+    inflight_files: Vec<PathBuf>,
+}
+
 fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -134,7 +235,6 @@ fn now_unix_secs() -> i64 {
 }
 
 fn udf_ts_to_unix(ts: UdfTimestamp) -> i64 {
-    // Civil date to days since 1970-01-01 (Howard Hinnant inverse)
     let mut y = ts.year as i64;
     let m = ts.month as i64;
     let d = ts.day as i64;
@@ -164,65 +264,119 @@ fn validate_non_ephemeral_name(name: &str) -> Result<()> {
 fn file_burn_cost_bytes(file_size: u64) -> u64 {
     let bs = SECTOR_SIZE as u64;
     if file_size <= (SECTOR_SIZE - 216) as u64 {
-        bs // inline EFE = 1 sector
+        bs
     } else {
-        file_size.div_ceil(bs).saturating_mul(bs).saturating_add(bs) // data sectors + EFE sector
+        file_size.div_ceil(bs).saturating_mul(bs).saturating_add(bs)
     }
 }
 
+fn escape_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Overlay POSIX virtual filesystem over `UdfVolume<D>`:
-/// - Instant reads (with local read cache so Finder thumbnails don't hammer the laser)
-/// - Instant local writes / renames / deletes staged in temp files
+/// - Range reads through a bounded 32 MiB LRU chunk cache (no whole-file RAM / `$TMPDIR` spikes)
+/// - Instant local writes / renames / deletes staged in local files with persistent journal recovery
 /// - Ephemeral RAM isolation for macOS junk files (`.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, etc.)
-/// - Atomic declarative VAT batch commit (`sync_to_disc`) rebuilding only dirty directories by `virtual_lbn`
+/// - 3-phase lock-free streaming VAT commit (`prepare_sync` -> `execute` -> `finish_sync`)
 pub struct OverlayFs<D: OpticalDevice> {
     volume: Option<UdfVolume<D>>,
     vol_info: VolumeInfo,
     read_only: bool,
     draining: bool,
+    sync_in_flight: bool,
+    sync_gen: u64,
     staging_dir: PathBuf,
+    persistent_staging: bool,
+    recovered_pending_count: usize,
     next_ino: u64,
+    next_stage_file_seq: u64,
     root_v_lbn: u32,
     root_unique_id: u64,
     nodes: HashMap<u64, VNode>,
-    /// Committed directory snapshots keyed by `dir_v_lbn` (used to detect minimal dirty dir set).
     committed_dirs: HashMap<u32, CommittedDirState>,
-    /// Committed non-root disc entries keyed by `v_lbn`: `(last_committed_path, kind)`.
     committed_nodes: HashMap<u32, (String, VFileType)>,
+    read_cache: ReadChunkCache,
     last_write_at: Option<Instant>,
 }
 
 impl<D: OpticalDevice> Drop for OverlayFs<D> {
     fn drop(&mut self) {
-        // NEVER silently destroy uncommitted user staged data!
-        if !self.pending_summary().is_dirty() {
-            let _ = fs::remove_dir_all(&self.staging_dir);
-        } else {
+        if self.pending_summary().is_dirty() {
+            let _ = self.persist_journal();
             eprintln!(
                 "[macudf-vfs] WARNING: preserving uncommitted staging directory at {}",
                 self.staging_dir.display()
             );
+        } else {
+            let _ = fs::remove_dir_all(&self.staging_dir);
         }
     }
 }
 
 impl<D: OpticalDevice> OverlayFs<D> {
-    /// Open an existing UDF volume into an overlay filesystem ready for mounting.
-    pub fn open(mut volume: UdfVolume<D>) -> Result<Self> {
-        let vol_info = volume.info()?;
-        // Mount finalized, non-VAT, or legacy UDF 1.50 VAT volumes read-only.
-        let read_only = vol_info.closed || !vol_info.is_vat || vol_info.udf_revision < 0x0200;
-
-        let root_v_lbn = volume.root_virtual_lbn();
-        let root_unique_id = volume.root_unique_id().unwrap_or(0);
-        volume.observe_unique_id(root_unique_id);
-
+    /// Open an existing UDF volume using an isolated temporary staging directory.
+    pub fn open(volume: UdfVolume<D>) -> Result<Self> {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let staging_dir = std::env::temp_dir().join(format!(
             "macudf-stage-{}-{}",
             std::process::id(),
             seq
         ));
+        Self::open_internal(volume, staging_dir, false)
+    }
+
+    /// Open an existing UDF volume using a persistent per-disc staging directory under `staging_root`.
+    /// If uncommitted staged changes remain from a previous crash/kill for the same disc, they are
+    /// automatically recovered into the overlay tree!
+    pub fn open_persistent(volume: UdfVolume<D>, staging_root: &Path) -> Result<Self> {
+        let fp = volume.volume_fingerprint();
+        let staging_dir = staging_root.join(format!("disc-{fp}"));
+        Self::open_internal(volume, staging_dir, true)
+    }
+
+    fn open_internal(
+        mut volume: UdfVolume<D>,
+        staging_dir: PathBuf,
+        persistent_staging: bool,
+    ) -> Result<Self> {
+        let vol_info = volume.info()?;
+        let read_only = vol_info.closed || !vol_info.is_vat || vol_info.udf_revision < 0x0200;
+
+        let root_v_lbn = volume.root_virtual_lbn();
+        let root_unique_id = volume.root_unique_id().unwrap_or(0);
+        volume.observe_unique_id(root_unique_id);
+
         fs::create_dir_all(&staging_dir)?;
 
         let mut fs_obj = Self {
@@ -230,13 +384,19 @@ impl<D: OpticalDevice> OverlayFs<D> {
             vol_info,
             read_only,
             draining: false,
+            sync_in_flight: false,
+            sync_gen: 0,
             staging_dir,
+            persistent_staging,
+            recovered_pending_count: 0,
             next_ino: ROOT_INO + 1,
+            next_stage_file_seq: 1,
             root_v_lbn,
             root_unique_id,
             nodes: HashMap::new(),
             committed_dirs: HashMap::new(),
             committed_nodes: HashMap::new(),
+            read_cache: ReadChunkCache::new(),
             last_write_at: None,
         };
 
@@ -254,22 +414,25 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 origin_disc_path: Some("/".into()),
                 ephemeral_root: false,
                 content_dirty: false,
+                content_version: 0,
+                frozen_for_sync: false,
                 children: BTreeMap::new(),
                 backing: None,
             },
         );
 
-        // Recursively index existing disc directory tree (metadata-only walk)
         fs_obj.load_disc_tree(ROOT_INO, root_v_lbn, root_v_lbn, "/")?;
-
-        // Inject ephemeral `.metadata_never_index` at root so Spotlight leaves the disc alone!
         fs_obj.inject_ephemeral_file(ROOT_INO, ".metadata_never_index", Vec::new());
+
+        if persistent_staging && !read_only {
+            fs_obj.recover_from_journal();
+        }
 
         Ok(fs_obj)
     }
 
-    fn vol_mut(&mut self) -> &mut UdfVolume<D> {
-        self.volume.as_mut().expect("UdfVolume already extracted")
+    fn vol_mut(&mut self) -> Result<&mut UdfVolume<D>> {
+        self.volume.as_mut().ok_or(VfsError::Busy)
     }
 
     pub fn volume_info(&self) -> &VolumeInfo {
@@ -280,25 +443,40 @@ impl<D: OpticalDevice> OverlayFs<D> {
         &self.staging_dir
     }
 
+    pub fn recovered_pending_count(&self) -> usize {
+        self.recovered_pending_count
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
 
-    /// Freeze or unfreeze new non-ephemeral mutations (used before unmount-sync so Finder cannot
-    /// race new writes while keeping the mount alive if sync fails).
     pub fn set_draining(&mut self, draining: bool) {
         self.draining = draining;
+        if draining && self.persistent_staging {
+            let _ = self.persist_journal();
+        }
     }
 
     pub fn is_draining(&self) -> bool {
         self.draining
     }
 
+    pub fn is_sync_in_flight(&self) -> bool {
+        self.sync_in_flight
+    }
+
+    /// Lock/unlock physical tray eject button on the underlying drive (no-op if drive is busy burning).
+    pub fn set_prevent_medium_removal(&mut self, prevent: bool) {
+        if let Some(vol) = self.volume.as_mut() {
+            let _ = vol.device().prevent_medium_removal(prevent);
+        }
+    }
+
     fn mutations_disallowed(&self) -> bool {
         self.read_only || self.draining
     }
 
-    /// Returns true if `ino` or ANY ancestor of `ino` is marked as an ephemeral macOS junk root.
     fn is_effectively_ephemeral(&self, ino: u64) -> bool {
         let mut cur = ino;
         for _ in 0..512 {
@@ -320,9 +498,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
     pub fn live_on_disc_bytes(&self) -> u64 {
         let mut total = 0u64;
         self.visit_live_nodes(ROOT_INO, &mut |n| {
-            if n.kind == VFileType::RegularFile
-                && matches!(n.backing, Some(FileBacking::OnDisc { .. }))
-            {
+            if n.kind == VFileType::RegularFile && matches!(n.backing, Some(FileBacking::OnDisc)) {
                 total = total.saturating_add(n.size);
             }
         });
@@ -343,8 +519,10 @@ impl<D: OpticalDevice> OverlayFs<D> {
         ino
     }
 
-    fn staging_path_for(&self, ino: u64, prefix: &str) -> PathBuf {
-        self.staging_dir.join(format!("{prefix}_{ino}.bin"))
+    fn alloc_stage_path(&mut self, ino: u64, prefix: &str) -> PathBuf {
+        let seq = self.next_stage_file_seq;
+        self.next_stage_file_seq += 1;
+        self.staging_dir.join(format!("{prefix}_{ino}_{seq}.bin"))
     }
 
     fn load_disc_tree(
@@ -354,11 +532,11 @@ impl<D: OpticalDevice> OverlayFs<D> {
         parent_v_lbn: u32,
         disc_dir_path: &str,
     ) -> Result<()> {
-        let entries = self.vol_mut().list_dir(disc_dir_path, false)?;
+        let entries = self.vol_mut()?.list_dir(disc_dir_path, false)?;
         let mut dir_children_state: BTreeMap<String, (u32, VFileType)> = BTreeMap::new();
 
         for entry in entries {
-            self.vol_mut().observe_unique_id(entry.unique_id);
+            self.vol_mut()?.observe_unique_id(entry.unique_id);
             let child_path = if disc_dir_path == "/" {
                 format!("/{}", entry.name)
             } else {
@@ -383,11 +561,13 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 origin_disc_path: Some(child_path.clone()),
                 ephemeral_root: false,
                 content_dirty: false,
+                content_version: 0,
+                frozen_for_sync: false,
                 children: BTreeMap::new(),
                 backing: if entry.is_dir {
                     None
                 } else {
-                    Some(FileBacking::OnDisc { cached_file: None })
+                    Some(FileBacking::OnDisc)
                 },
             };
             dir_children_state.insert(entry.name.clone(), (entry.virtual_lbn, kind));
@@ -411,6 +591,245 @@ impl<D: OpticalDevice> OverlayFs<D> {
             },
         );
         Ok(())
+    }
+
+    /// Persist a lightweight atomic TSV manifest of pending uncommitted changes into `staging_dir`
+    /// so a crash or `SIGKILL` can recover user staged files on next mount of the same disc.
+    fn persist_journal(&self) -> Result<()> {
+        let journal_path = self.staging_dir.join(JOURNAL_FILENAME);
+        let summary = self.pending_summary();
+        if !summary.is_dirty() {
+            let _ = fs::remove_file(&journal_path);
+            return Ok(());
+        }
+
+        let mut lines = String::new();
+        lines.push_str("# MacUDF staging journal v1\n");
+
+        // 1. Record deleted paths (deepest first for clean replay)
+        let mut deleted = summary.deleted_paths;
+        deleted.sort_by(|a, b| {
+            b.matches('/')
+                .count()
+                .cmp(&a.matches('/').count())
+                .then_with(|| b.cmp(a))
+        });
+        for dp in deleted {
+            lines.push_str(&format!("X\t{}\n", escape_tsv(&dp)));
+        }
+
+        // 2. Record created directories (shallowest first)
+        let mut created_dirs = summary.created_dirs;
+        created_dirs.sort_by_key(|p| (p.matches('/').count(), p.clone()));
+        for d in created_dirs {
+            lines.push_str(&format!("D\t{}\n", escape_tsv(&d)));
+        }
+
+        // 3. Record renamed committed entries (so moved-but-unmodified files recover too)
+        for (from, to) in summary.renamed_paths {
+            lines.push_str(&format!("R\t{}\t{}\n", escape_tsv(&from), escape_tsv(&to)));
+        }
+
+        // 4. Record all dirty staged files with their staging filename and mtime
+        let mut file_records: Vec<(String, String, i64)> = Vec::new();
+        self.visit_live_nodes(ROOT_INO, &mut |n| {
+            if n.ino == ROOT_INO || n.kind != VFileType::RegularFile {
+                return;
+            }
+            if n.origin_v_lbn.is_none() || n.content_dirty {
+                if let (Some(path), Some(FileBacking::StagedFile(sp))) =
+                    (self.full_path(n.ino), n.backing.as_ref())
+                {
+                    if let Some(fname) = sp.file_name().and_then(|f| f.to_str()) {
+                        file_records.push((path, fname.to_string(), n.mtime_sec));
+                    }
+                }
+            }
+        });
+        file_records.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, fname, mtime) in file_records {
+            lines.push_str(&format!(
+                "F\t{}\t{}\t{}\n",
+                escape_tsv(&path),
+                escape_tsv(&fname),
+                mtime
+            ));
+        }
+
+        let tmp_path = self.staging_dir.join("pending_manifest.tmp");
+        fs::write(&tmp_path, lines.as_bytes())?;
+        fs::rename(&tmp_path, &journal_path)?;
+        Ok(())
+    }
+
+    fn maybe_persist_journal(&self) {
+        if self.persistent_staging {
+            let _ = self.persist_journal();
+        }
+    }
+
+    fn ensure_dir_chain_for_recovery(&mut self, dir_path: &str) -> Option<u64> {
+        let mut cur = ROOT_INO;
+        for seg in dir_path.split('/').filter(|s| !s.is_empty()) {
+            let next = self.nodes.get(&cur)?.children.get(seg).copied();
+            if let Some(ino) = next {
+                if self.nodes.get(&ino)?.kind != VFileType::Directory {
+                    return None;
+                }
+                cur = ino;
+            } else {
+                let attr = self.mkdir(cur, seg).ok()?;
+                cur = attr.ino;
+            }
+        }
+        Some(cur)
+    }
+
+    fn recover_from_journal(&mut self) {
+        let journal_path = self.staging_dir.join(JOURNAL_FILENAME);
+        let Ok(content) = fs::read_to_string(&journal_path) else {
+            return;
+        };
+        let mut recovered = 0usize;
+
+        // Avoid rewriting journal while replaying it
+        self.persistent_staging = false;
+
+        let mut dirs_to_create: Vec<String> = Vec::new();
+        let mut renames_to_apply: Vec<(String, String)> = Vec::new();
+        let mut files_to_recover: Vec<(String, String, i64)> = Vec::new();
+        let mut deletes_to_apply: Vec<String> = Vec::new();
+
+        for line in content.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.first().copied() {
+                Some("D") if parts.len() >= 2 => {
+                    dirs_to_create.push(unescape_tsv(parts[1]));
+                }
+                Some("R") if parts.len() >= 3 => {
+                    renames_to_apply.push((unescape_tsv(parts[1]), unescape_tsv(parts[2])));
+                }
+                Some("F") if parts.len() >= 4 => {
+                    let mtime = parts[3].parse::<i64>().unwrap_or_else(|_| now_unix_secs());
+                    files_to_recover.push((unescape_tsv(parts[1]), unescape_tsv(parts[2]), mtime));
+                }
+                Some("X") if parts.len() >= 2 => {
+                    deletes_to_apply.push(unescape_tsv(parts[1]));
+                }
+                _ => {}
+            }
+        }
+
+        // Order: create new dirs -> apply renames -> restore staged files -> apply deletes
+        for d in dirs_to_create {
+            if self.resolve_path_ino(&d).is_err() && self.ensure_dir_chain_for_recovery(&d).is_some() {
+                recovered += 1;
+            }
+        }
+        for (from, to) in renames_to_apply {
+            if let Ok((sp, sn)) = self.resolve_parent_and_name(&from) {
+                if let Some((parent_str, dn)) = to.rsplit_once('/') {
+                    if let Some(dp) = self.ensure_dir_chain_for_recovery(parent_str) {
+                        if self.rename(sp, &sn, dp, dn).is_ok() {
+                            recovered += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (path, fname, mtime) in files_to_recover {
+            let staged_path = self.staging_dir.join(&fname);
+            let Ok(meta) = fs::metadata(&staged_path) else {
+                continue;
+            };
+            let file_size = meta.len();
+            let Some((parent_str, name)) = path.rsplit_once('/') else {
+                continue;
+            };
+            if validate_non_ephemeral_name(name).is_err() {
+                continue;
+            }
+            let Some(parent_ino) = self.ensure_dir_chain_for_recovery(parent_str) else {
+                continue;
+            };
+            let existing = self
+                .nodes
+                .get(&parent_ino)
+                .and_then(|p| p.children.get(name).copied());
+            match existing {
+                Some(ino) => {
+                    if let Some(n) = self.nodes.get_mut(&ino) {
+                        if n.kind == VFileType::RegularFile {
+                            n.backing = Some(FileBacking::StagedFile(staged_path));
+                            n.size = file_size;
+                            n.mtime_sec = mtime;
+                            n.content_dirty = true;
+                            n.content_version = n.content_version.saturating_add(1);
+                            recovered += 1;
+                        }
+                    }
+                }
+                None => {
+                    let ino = self.alloc_ino();
+                    let node = VNode {
+                        ino,
+                        parent: parent_ino,
+                        name: name.to_string(),
+                        kind: VFileType::RegularFile,
+                        size: file_size,
+                        mtime_sec: mtime,
+                        origin_v_lbn: None,
+                        origin_unique_id: None,
+                        origin_disc_path: None,
+                        ephemeral_root: false,
+                        content_dirty: true,
+                        content_version: 1,
+                        frozen_for_sync: false,
+                        children: BTreeMap::new(),
+                        backing: Some(FileBacking::StagedFile(staged_path)),
+                    };
+                    self.nodes.insert(ino, node);
+                    if let Some(p) = self.nodes.get_mut(&parent_ino) {
+                        p.children.insert(name.to_string(), ino);
+                    }
+                    recovered += 1;
+                }
+            }
+        }
+        for del in deletes_to_apply {
+            if let Ok((p, name)) = self.resolve_parent_and_name(&del) {
+                let is_dir = self
+                    .nodes
+                    .get(&p)
+                    .and_then(|pn| pn.children.get(&name))
+                    .and_then(|c| self.nodes.get(c))
+                    .is_some_and(|n| n.kind == VFileType::Directory);
+                let ok = if is_dir {
+                    self.rmdir(p, &name).is_ok()
+                } else {
+                    self.unlink(p, &name).is_ok()
+                };
+                if ok {
+                    recovered += 1;
+                }
+            }
+        }
+
+        // Advance stage file sequence beyond existing files in staging_dir to avoid filename collisions
+        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
+            let count = rd.count() as u64;
+            self.next_stage_file_seq = self.next_stage_file_seq.max(count + 100);
+        }
+
+        self.persistent_staging = true;
+        self.recovered_pending_count = recovered;
+        if recovered > 0 {
+            self.last_write_at = Some(Instant::now());
+            let _ = self.persist_journal();
+        }
     }
 
     fn visit_live_nodes(&self, dir_ino: u64, f: &mut impl FnMut(&VNode)) {
@@ -449,6 +868,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
             origin_disc_path: None,
             ephemeral_root: true,
             content_dirty: false,
+            content_version: 0,
+            frozen_for_sync: false,
             children: BTreeMap::new(),
             backing: Some(FileBacking::EphemeralRam(data)),
         };
@@ -503,7 +924,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
     }
 
-    /// Reconstruct current full POSIX path for `ino`.
     pub fn full_path(&self, ino: u64) -> Option<String> {
         if ino == ROOT_INO {
             return Some("/".into());
@@ -542,7 +962,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
         Ok(cur)
     }
 
-    /// Split a path like `/a/b/c.txt` into `(parent_ino, "c.txt")`.
     pub fn resolve_parent_and_name(&self, path: &str) -> Result<(u64, String)> {
         let parts: Vec<&str> = path
             .split('/')
@@ -601,71 +1020,91 @@ impl<D: OpticalDevice> OverlayFs<D> {
         Ok(out)
     }
 
-    fn read_disc_payload(&mut self, origin_v_lbn: Option<u32>, origin_path: Option<String>) -> Result<Vec<u8>> {
-        if let Some(v_lbn) = origin_v_lbn {
-            return Ok(self.vol_mut().read_file_by_v_lbn(v_lbn)?);
+    /// Range-read from an `OnDisc` file through the bounded 32 MiB LRU 64 KiB chunk cache.
+    fn read_on_disc_range(&mut self, v_lbn: u32, file_size: u64, offset: u64, size: usize) -> Result<Vec<u8>> {
+        if size == 0 || offset >= file_size {
+            return Ok(Vec::new());
         }
-        if let Some(disc_path) = origin_path {
-            return Ok(self.vol_mut().read_file(&disc_path)?);
-        }
-        Err(VfsError::NotFound)
-    }
+        let want = (size as u64).min(file_size - offset) as usize;
+        let mut out = Vec::with_capacity(want);
+        let mut cur_off = offset;
+        let mut remaining = want;
 
-    /// Ensure an `OnDisc` file is materialized in local read cache or staging file.
-    fn ensure_readable_path(&mut self, ino: u64) -> Result<Option<PathBuf>> {
-        let (origin_v, origin_path, backing) = {
-            let node = self.nodes.get(&ino).ok_or(VfsError::NotFound)?;
-            if node.kind != VFileType::RegularFile {
-                return Err(VfsError::IsADirectory);
-            }
-            (
-                node.origin_v_lbn,
-                node.origin_disc_path.clone(),
-                node.backing.clone(),
-            )
-        };
-        match backing {
-            Some(FileBacking::EphemeralRam(_)) => Ok(None),
-            Some(FileBacking::StagedFile(p)) => Ok(Some(p)),
-            Some(FileBacking::OnDisc {
-                cached_file: Some(p),
-            }) => Ok(Some(p)),
-            Some(FileBacking::OnDisc { cached_file: None }) => {
-                let data = self.read_disc_payload(origin_v, origin_path)?;
-                let cache_path = self.staging_path_for(ino, "cache");
-                fs::write(&cache_path, &data)?;
-                if let Some(node) = self.nodes.get_mut(&ino) {
-                    node.backing = Some(FileBacking::OnDisc {
-                        cached_file: Some(cache_path.clone()),
-                    });
+        while remaining > 0 {
+            let chunk_idx = cur_off / READ_CACHE_CHUNK_BYTES as u64;
+            let in_chunk = (cur_off % READ_CACHE_CHUNK_BYTES as u64) as usize;
+            if let Some(cached) = self.read_cache.get(v_lbn, chunk_idx) {
+                if in_chunk >= cached.len() {
+                    break;
                 }
-                Ok(Some(cache_path))
+                let take = remaining.min(cached.len() - in_chunk);
+                out.extend_from_slice(&cached[in_chunk..in_chunk + take]);
+                cur_off += take as u64;
+                remaining -= take;
+                continue;
             }
-            None => Err(VfsError::IsADirectory),
+
+            let chunk_start = chunk_idx * READ_CACHE_CHUNK_BYTES as u64;
+            let data = self
+                .vol_mut()?
+                .read_file_range_by_v_lbn(v_lbn, chunk_start, READ_CACHE_CHUNK_BYTES)?;
+            if data.is_empty() || in_chunk >= data.len() {
+                break;
+            }
+            let take = remaining.min(data.len() - in_chunk);
+            out.extend_from_slice(&data[in_chunk..in_chunk + take]);
+            self.read_cache.insert(v_lbn, chunk_idx, data);
+            cur_off += take as u64;
+            remaining -= take;
         }
+
+        Ok(out)
     }
 
-    /// Copy-on-Write: ensure a non-ephemeral regular file has a writable `StagedFile`.
-    /// Checks WORM disc space BEFORE copying an existing `OnDisc` file to staging!
+    /// Stream an `OnDisc` file in 64 KiB chunks into a local `StagedFile` without loading the
+    /// whole file into RAM!
+    fn stream_on_disc_to_staged(&mut self, v_lbn: u32, file_size: u64, dst_path: &Path) -> Result<()> {
+        let mut out_file = File::create(dst_path)?;
+        let mut off = 0u64;
+        while off < file_size {
+            let chunk_len = ((file_size - off) as usize).min(READ_CACHE_CHUNK_BYTES);
+            let bytes = self.read_on_disc_range(v_lbn, file_size, off, chunk_len)?;
+            if bytes.is_empty() {
+                break;
+            }
+            out_file.write_all(&bytes)?;
+            off += bytes.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Copy-on-Write: ensure a non-ephemeral regular file has a private writable `StagedFile`.
+    /// - Checks WORM disc space BEFORE copying an `OnDisc` file to staging.
+    /// - If the current `StagedFile` is hard-linked to an active background burn (`frozen_for_sync`),
+    ///   forks a fresh staging file first so the in-flight laser stream is NEVER mutated!
     fn ensure_writable_staged(&mut self, ino: u64, projected_size: Option<u64>) -> Result<Option<PathBuf>> {
         let ephemeral = self.is_effectively_ephemeral(ino);
-        let (origin_v, origin_path, cur_size, backing) = {
+        let (origin_v, cur_size, frozen, backing) = {
             let node = self.nodes.get(&ino).ok_or(VfsError::NotFound)?;
             if node.kind != VFileType::RegularFile {
                 return Err(VfsError::IsADirectory);
             }
-            (
-                node.origin_v_lbn,
-                node.origin_disc_path.clone(),
-                node.size,
-                node.backing.clone(),
-            )
+            (node.origin_v_lbn, node.size, node.frozen_for_sync, node.backing.clone())
         };
         if ephemeral {
-            // If a previously staged/on-disc file was moved into `.Trashes`, allow local RAM/file ops
-            // without touching disc state.
             match backing {
-                Some(FileBacking::StagedFile(p)) => return Ok(Some(p)),
+                Some(FileBacking::StagedFile(p)) => {
+                    if frozen {
+                        let new_path = self.alloc_stage_path(ino, "stage");
+                        fs::copy(&p, &new_path)?;
+                        if let Some(n) = self.nodes.get_mut(&ino) {
+                            n.backing = Some(FileBacking::StagedFile(new_path.clone()));
+                            n.frozen_for_sync = false;
+                        }
+                        return Ok(Some(new_path));
+                    }
+                    return Ok(Some(p));
+                }
                 _ => return Ok(None),
             }
         }
@@ -673,29 +1112,44 @@ impl<D: OpticalDevice> OverlayFs<D> {
             return Err(VfsError::ReadOnly);
         }
         match backing {
-            Some(FileBacking::StagedFile(p)) => Ok(Some(p)),
-            Some(FileBacking::OnDisc { cached_file }) => {
-                // On WORM media, modifying even 1 byte of an existing OnDisc file requires burning a
-                // full new copy of the file! Verify space BEFORE mutating state.
+            Some(FileBacking::StagedFile(p)) => {
+                if frozen {
+                    // Break hardlink with active burn snapshot by forking a new staging file!
+                    let new_path = self.alloc_stage_path(ino, "stage");
+                    fs::copy(&p, &new_path)?;
+                    if let Some(n) = self.nodes.get_mut(&ino) {
+                        n.backing = Some(FileBacking::StagedFile(new_path.clone()));
+                        n.frozen_for_sync = false;
+                    }
+                    self.maybe_persist_journal();
+                    Ok(Some(new_path))
+                } else {
+                    Ok(Some(p))
+                }
+            }
+            Some(FileBacking::OnDisc) => {
                 let target_size = projected_size.unwrap_or(cur_size);
                 let needed = file_burn_cost_bytes(target_size);
                 if needed > self.estimated_free_bytes() {
                     return Err(VfsError::NoSpace);
                 }
 
-                let stage_path = self.staging_path_for(ino, "stage");
-                if let Some(cp) = cached_file {
-                    fs::copy(&cp, &stage_path)?;
-                } else if origin_v.is_some() || origin_path.is_some() {
-                    let data = self.read_disc_payload(origin_v, origin_path)?;
-                    fs::write(&stage_path, &data)?;
+                let stage_path = self.alloc_stage_path(ino, "stage");
+                if let Some(v_lbn) = origin_v {
+                    if target_size == 0 {
+                        File::create(&stage_path)?;
+                    } else {
+                        self.stream_on_disc_to_staged(v_lbn, cur_size, &stage_path)?;
+                    }
                 } else {
                     File::create(&stage_path)?;
                 }
                 if let Some(node) = self.nodes.get_mut(&ino) {
                     node.backing = Some(FileBacking::StagedFile(stage_path.clone()));
                     node.content_dirty = true;
+                    node.frozen_for_sync = false;
                 }
+                self.maybe_persist_journal();
                 Ok(Some(stage_path))
             }
             Some(FileBacking::EphemeralRam(_)) => Ok(None),
@@ -707,29 +1161,39 @@ impl<D: OpticalDevice> OverlayFs<D> {
         if size == 0 {
             return Ok(Vec::new());
         }
-        if let Some(path) = self.ensure_readable_path(ino)? {
-            let mut file = File::open(&path)?;
-            let file_len = file.metadata()?.len();
-            if offset >= file_len {
-                return Ok(Vec::new());
-            }
-            let to_read = (size as u64).min(file_len - offset) as usize;
-            file.seek(SeekFrom::Start(offset))?;
-            let mut buf = vec![0u8; to_read];
-            file.read_exact(&mut buf)?;
-            Ok(buf)
-        } else {
+        let (kind, file_size, origin_v, backing) = {
             let node = self.nodes.get(&ino).ok_or(VfsError::NotFound)?;
-            if let Some(FileBacking::EphemeralRam(ref data)) = node.backing {
+            (node.kind, node.size, node.origin_v_lbn, node.backing.clone())
+        };
+        if kind != VFileType::RegularFile {
+            return Err(VfsError::IsADirectory);
+        }
+        match backing {
+            Some(FileBacking::StagedFile(path)) => {
+                let mut file = File::open(&path)?;
+                let file_len = file.metadata()?.len();
+                if offset >= file_len {
+                    return Ok(Vec::new());
+                }
+                let to_read = (size as u64).min(file_len - offset) as usize;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; to_read];
+                file.read_exact(&mut buf)?;
+                Ok(buf)
+            }
+            Some(FileBacking::OnDisc) => {
+                let v_lbn = origin_v.ok_or(VfsError::NotFound)?;
+                self.read_on_disc_range(v_lbn, file_size, offset, size)
+            }
+            Some(FileBacking::EphemeralRam(data)) => {
                 let off = offset as usize;
                 if off >= data.len() {
                     return Ok(Vec::new());
                 }
                 let end = (off + size).min(data.len());
                 Ok(data[off..end].to_vec())
-            } else {
-                Err(VfsError::IsADirectory)
             }
+            None => Err(VfsError::IsADirectory),
         }
     }
 
@@ -758,6 +1222,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 node.mtime_sec = now_unix_secs();
                 if !ephemeral {
                     node.content_dirty = true;
+                    node.content_version = node.content_version.saturating_add(1);
                 }
             }
             if !ephemeral {
@@ -765,7 +1230,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
             Ok(data.len())
         } else {
-            // Ephemeral RAM junk file (never hits disc or sets last_write_at)
             let node = self.nodes.get_mut(&ino).ok_or(VfsError::NotFound)?;
             if let Some(FileBacking::EphemeralRam(ref mut buf)) = node.backing {
                 let off = offset as usize;
@@ -805,10 +1269,12 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 node.mtime_sec = now_unix_secs();
                 if !ephemeral {
                     node.content_dirty = true;
+                    node.content_version = node.content_version.saturating_add(1);
                 }
             }
             if !ephemeral {
                 self.last_write_at = Some(Instant::now());
+                self.maybe_persist_journal();
             }
             self.getattr(ino)
         } else {
@@ -865,7 +1331,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         let backing = if ephemeral {
             FileBacking::EphemeralRam(Vec::new())
         } else {
-            let stage_path = self.staging_path_for(ino, "stage");
+            let stage_path = self.alloc_stage_path(ino, "stage");
             File::create(&stage_path)?;
             FileBacking::StagedFile(stage_path)
         };
@@ -883,6 +1349,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
             origin_disc_path: None,
             ephemeral_root: own_junk,
             content_dirty: !ephemeral,
+            content_version: if ephemeral { 0 } else { 1 },
+            frozen_for_sync: false,
             children: BTreeMap::new(),
             backing: Some(backing),
         };
@@ -894,6 +1362,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
+            self.maybe_persist_journal();
         }
         Ok(attr)
     }
@@ -939,6 +1408,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
             origin_disc_path: None,
             ephemeral_root: own_junk,
             content_dirty: false,
+            content_version: 0,
+            frozen_for_sync: false,
             children: BTreeMap::new(),
             backing: None,
         };
@@ -950,6 +1421,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
+            self.maybe_persist_journal();
         }
         Ok(attr)
     }
@@ -982,6 +1454,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
+            self.maybe_persist_journal();
         }
         Ok(())
     }
@@ -1000,17 +1473,13 @@ impl<D: OpticalDevice> OverlayFs<D> {
             if child.kind != VFileType::Directory {
                 return Err(VfsError::NotADirectory);
             }
-            // Ignore ephemeral junk children (e.g. `.DS_Store`) when checking if a non-ephemeral dir is empty!
-            let has_real_child = child
-                .children
-                .values()
-                .any(|&c| {
-                    if ephemeral {
-                        true
-                    } else {
-                        !self.is_effectively_ephemeral(c)
-                    }
-                });
+            let has_real_child = child.children.values().any(|&c| {
+                if ephemeral {
+                    true
+                } else {
+                    !self.is_effectively_ephemeral(c)
+                }
+            });
             if has_real_child {
                 return Err(VfsError::DirectoryNotEmpty);
             }
@@ -1032,6 +1501,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
+            self.maybe_persist_journal();
         }
         Ok(())
     }
@@ -1050,8 +1520,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
     }
 
-    /// Pre-check every non-junk node inside a subtree that is being promoted from ephemeral -> real,
-    /// ensuring all filenames fit UDF CS0 limits and total bytes fit remaining disc space.
     fn precheck_promote_subtree(&self, ino: u64, override_name: Option<&str>) -> Result<u64> {
         let Some(node) = self.nodes.get(&ino) else {
             return Ok(0);
@@ -1080,8 +1548,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
         Ok(cost)
     }
 
-    /// Recursively promote `EphemeralRam` files inside a subtree moved out of `.TemporaryItems`/`.Trashes`
-    /// into real `StagedFile`s so they will be burned on next sync.
     fn promote_ephemeral_subtree(&mut self, ino: u64) -> Result<()> {
         let (kind, children, ram_bytes, is_junk) = {
             let Some(n) = self.nodes.get(&ino) else {
@@ -1099,11 +1565,12 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if kind == VFileType::RegularFile {
             if let Some(bytes) = ram_bytes {
-                let sp = self.staging_path_for(ino, "stage");
+                let sp = self.alloc_stage_path(ino, "stage");
                 fs::write(&sp, &bytes)?;
                 if let Some(n) = self.nodes.get_mut(&ino) {
                     n.backing = Some(FileBacking::StagedFile(sp));
                     n.content_dirty = true;
+                    n.content_version = n.content_version.saturating_add(1);
                 }
             }
         } else {
@@ -1157,7 +1624,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
         }
 
-        // Prevent moving a directory inside itself
         if src_kind == VFileType::Directory {
             let mut cur = dst_parent;
             while cur != ROOT_INO {
@@ -1170,7 +1636,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
         }
 
-        // Handle existing destination (POSIX overwrite)
         if let Some(&dst_ino) = self.nodes.get(&dst_parent).unwrap().children.get(dst_name) {
             let dst_kind = self.nodes.get(&dst_ino).map(|n| n.kind);
             match (src_kind, dst_kind) {
@@ -1186,7 +1651,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
         }
 
-        // Detach from source parent, update node, attach to destination parent
         let now = now_unix_secs();
         if let Some(sp) = self.nodes.get_mut(&src_parent) {
             sp.children.remove(src_name);
@@ -1202,32 +1666,23 @@ impl<D: OpticalDevice> OverlayFs<D> {
             dp.mtime_sec = now;
         }
 
-        // If moved from ephemeral (e.g. `.TemporaryItems` / `.Trashes`) into real tree, promote RAM files!
         if src_ephem && !dst_ephem {
             self.promote_ephemeral_subtree(src_ino)?;
         }
 
         if !src_ephem || !dst_ephem {
             self.last_write_at = Some(Instant::now());
+            self.maybe_persist_journal();
         }
         Ok(())
     }
 
     fn cleanup_node_files(&self, node: &VNode) {
-        match &node.backing {
-            Some(FileBacking::StagedFile(p)) => {
-                let _ = fs::remove_file(p);
-            }
-            Some(FileBacking::OnDisc {
-                cached_file: Some(p),
-            }) => {
-                let _ = fs::remove_file(p);
-            }
-            _ => {}
+        if let Some(FileBacking::StagedFile(p)) = &node.backing {
+            let _ = fs::remove_file(p);
         }
     }
 
-    /// Estimate remaining free bytes on the optical disc minus currently staged dirty file/dir bytes.
     pub fn estimated_free_bytes(&self) -> u64 {
         let raw_free = (self.vol_info.free_blocks as u64) * (SECTOR_SIZE as u64);
         let mut staged = 0u64;
@@ -1245,7 +1700,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 _ => {}
             }
         });
-        // Reserve 64 KiB for dirty directory rewrites / VAT / DVD ECC padding / CD linking overhead
         raw_free.saturating_sub(staged).saturating_sub(65_536)
     }
 
@@ -1263,7 +1717,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
     }
 
-    /// Summarize all pending staged changes not yet burned to the optical disc.
     pub fn pending_summary(&self) -> PendingSummary {
         let mut created_dirs = Vec::new();
         let mut added_files = Vec::new();
@@ -1326,19 +1779,17 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
     }
 
-    /// Commit all pending overlay mutations to the optical disc as ONE sequential write + ONE VAT ICB!
-    ///
-    /// Uses declarative node-identity (`virtual_lbn`) tree diffing:
-    /// - Writes only newly created or content-modified files
-    /// - Rebuilds only newly created or structurally-changed directories (compacting obsolete FIDs)
-    /// - Frees unreachable previously-committed VAT entries
-    /// Immune to path-collision, delete-recreate, rename-cycle, and `.Trashes` ordering bugs.
-    pub fn sync_to_disc(&mut self) -> Result<SyncReport> {
+    /// Phase 1 of 3-phase lock-free sync: snapshot the dirty delta and freeze staged files into
+    /// immutable hard-linked `inflight_*.bin` paths, then hand ownership of `UdfVolume<D>` to
+    /// `PreparedSync<D>` so Phase 2 (`execute()`) burns WITHOUT holding `Mutex<OverlayFs>`!
+    pub fn prepare_sync(&mut self) -> Result<Option<PreparedSync<D>>> {
         if self.read_only {
             return Err(VfsError::ReadOnly);
         }
+        if self.sync_in_flight || self.volume.is_none() {
+            return Err(VfsError::Busy);
+        }
 
-        // 1. Collect all reachable non-ephemeral nodes in deterministic tree order
         let mut live_inos: Vec<u64> = Vec::new();
         self.visit_live_nodes(ROOT_INO, &mut |n| {
             live_inos.push(n.ino);
@@ -1348,9 +1799,15 @@ impl<D: OpticalDevice> OverlayFs<D> {
         let mut live_v_lbns: HashSet<u32> = HashSet::new();
         let mut total_live_files: u32 = 0;
         let mut total_live_dirs: u32 = 0;
+        let mut burned_paths: HashMap<u64, String> = HashMap::new();
+        let mut burned_kinds: HashMap<u64, VFileType> = HashMap::new();
+        let mut burned_versions: HashMap<u64, u64> = HashMap::new();
 
         for &ino in &live_inos {
             let n = &self.nodes[&ino];
+            burned_paths.insert(ino, self.full_path(ino).unwrap_or_else(|| "/".into()));
+            burned_kinds.insert(ino, n.kind);
+            burned_versions.insert(ino, n.content_version);
             match n.kind {
                 VFileType::RegularFile => total_live_files = total_live_files.saturating_add(1),
                 VFileType::Directory => total_live_dirs = total_live_dirs.saturating_add(1),
@@ -1363,48 +1820,87 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         existing_identities.insert(ROOT_INO, (self.root_v_lbn, self.root_unique_id));
 
-        // 2. Collect dirty file writes
+        self.sync_gen = self.sync_gen.saturating_add(1);
+        let sync_gen = self.sync_gen;
+        let mut inflight_files: Vec<PathBuf> = Vec::new();
+        let mut frozen_inos: Vec<u64> = Vec::new();
+        let mut overwritten_v_lbns: Vec<u32> = Vec::new();
         let mut file_writes: Vec<TreeFileWrite> = Vec::new();
+
         for &ino in &live_inos {
-            let n = &self.nodes[&ino];
-            if n.kind != VFileType::RegularFile {
+            let (kind, origin_v, origin_uid, dirty, mtime_sec, size, backing) = {
+                let n = &self.nodes[&ino];
+                (
+                    n.kind,
+                    n.origin_v_lbn,
+                    n.origin_unique_id,
+                    n.content_dirty,
+                    n.mtime_sec,
+                    n.size,
+                    n.backing.clone(),
+                )
+            };
+            if kind != VFileType::RegularFile {
                 continue;
             }
-            if n.origin_v_lbn.is_none() || n.content_dirty {
-                let data = match n.backing.as_ref() {
-                    Some(FileBacking::StagedFile(p)) => fs::read(p)?,
-                    Some(FileBacking::OnDisc {
-                        cached_file: Some(p),
-                    }) => fs::read(p)?,
-                    Some(FileBacking::OnDisc { cached_file: None }) => {
-                        let ov = n.origin_v_lbn;
-                        let op = n.origin_disc_path.clone();
-                        self.read_disc_payload(ov, op)?
+            if origin_v.is_none() || dirty {
+                if let Some(v) = origin_v {
+                    overwritten_v_lbns.push(v);
+                }
+                let source = match backing {
+                    Some(FileBacking::StagedFile(p)) => {
+                        let actual_len = fs::metadata(&p)?.len();
+                        let frozen_path = self
+                            .staging_dir
+                            .join(format!("inflight_{sync_gen}_{ino}.bin"));
+                        if fs::hard_link(&p, &frozen_path).is_err() {
+                            fs::copy(&p, &frozen_path)?;
+                        }
+                        inflight_files.push(frozen_path.clone());
+                        frozen_inos.push(ino);
+                        TreeFileSource::FilePath {
+                            path: frozen_path,
+                            len: actual_len,
+                        }
                     }
-                    Some(FileBacking::EphemeralRam(b)) => b.clone(),
-                    None => Vec::new(),
+                    Some(FileBacking::OnDisc) => {
+                        let v_lbn = origin_v.ok_or(VfsError::NotFound)?;
+                        let frozen_path = self
+                            .staging_dir
+                            .join(format!("inflight_{sync_gen}_{ino}.bin"));
+                        self.stream_on_disc_to_staged(v_lbn, size, &frozen_path)?;
+                        inflight_files.push(frozen_path.clone());
+                        TreeFileSource::FilePath {
+                            path: frozen_path,
+                            len: size,
+                        }
+                    }
+                    Some(FileBacking::EphemeralRam(b)) => TreeFileSource::Memory(b),
+                    None => TreeFileSource::Memory(Vec::new()),
                 };
-                let n = &self.nodes[&ino];
                 file_writes.push(TreeFileWrite {
                     node_id: ino,
-                    v_lbn: n.origin_v_lbn,
-                    unique_id: n.origin_unique_id,
-                    mtime_sec: n.mtime_sec,
-                    data,
+                    v_lbn: origin_v,
+                    unique_id: origin_uid,
+                    mtime_sec,
+                    source,
                 });
             }
         }
 
-        // 3. Collect dirty directories (new dirs, moved dirs whose parent v_lbn changed,
-        //    or dirs whose live child map `(name -> (v_lbn, kind))` changed)
         let mut dir_writes: Vec<TreeDirWrite> = Vec::new();
+        let mut burned_dir_parents: HashMap<u64, u64> = HashMap::new();
+        let mut burned_dir_children: HashMap<u64, Vec<(String, u64, VFileType)>> = HashMap::new();
+
         for &ino in &live_inos {
             let n = &self.nodes[&ino];
             if n.kind != VFileType::Directory {
                 continue;
             }
+            burned_dir_parents.insert(ino, n.parent);
 
             let mut live_children: Vec<TreeDirChild> = Vec::new();
+            let mut snap_children: Vec<(String, u64, VFileType)> = Vec::new();
             let mut cur_child_map: BTreeMap<String, (u32, VFileType)> = BTreeMap::new();
             let mut has_new_child = false;
 
@@ -1420,6 +1916,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
                     is_dir: child.kind == VFileType::Directory,
                     node_id: cino,
                 });
+                snap_children.push((cname.clone(), cino, child.kind));
                 match child.origin_v_lbn {
                     Some(cv) => {
                         cur_child_map.insert(cname.clone(), (cv, child.kind));
@@ -1429,6 +1926,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
                     }
                 }
             }
+            burned_dir_children.insert(ino, snap_children);
 
             let is_dirty = match n.origin_v_lbn {
                 None => true,
@@ -1457,7 +1955,6 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
         }
 
-        // 4. Collect freed virtual LBNs (previously committed nodes no longer in live tree)
         let mut freed_v_lbns: Vec<u32> = self
             .committed_nodes
             .keys()
@@ -1467,13 +1964,17 @@ impl<D: OpticalDevice> OverlayFs<D> {
         freed_v_lbns.sort_unstable();
 
         if file_writes.is_empty() && dir_writes.is_empty() && freed_v_lbns.is_empty() {
-            return Ok(SyncReport {
-                ops_committed: 0,
-                bytes_written: 0,
-                new_vat_lba: self.vol_info.vat_icb_lba,
-                new_nwa: self.vol_info.next_writable_address,
-                free_blocks: self.vol_info.free_blocks,
-            });
+            for p in inflight_files {
+                let _ = fs::remove_file(p);
+            }
+            return Ok(None);
+        }
+
+        let logical_change_count = self.pending_summary().change_count();
+        for ino in frozen_inos {
+            if let Some(n) = self.nodes.get_mut(&ino) {
+                n.frozen_for_sync = true;
+            }
         }
 
         let plan = TreeCommitPlan {
@@ -1481,59 +1982,104 @@ impl<D: OpticalDevice> OverlayFs<D> {
             existing_identities,
             file_writes,
             dir_writes,
-            freed_v_lbns,
+            freed_v_lbns: freed_v_lbns.clone(),
             total_live_files,
             total_live_dirs,
         };
+        let snapshot = SyncSnapshot {
+            live_inos,
+            burned_paths,
+            burned_kinds,
+            burned_versions,
+            burned_dir_parents,
+            burned_dir_children,
+            overwritten_v_lbns,
+            freed_v_lbns,
+            logical_change_count,
+        };
 
-        // 5. Execute the single atomic VAT commit on the optical disc!
-        let logical_change_count = self.pending_summary().change_count();
-        let outcome = self.vol_mut().commit_tree(&plan)?;
-        self.vol_info = self.vol_mut().info()?;
+        let volume = self.volume.take().expect("volume checked Some");
+        self.sync_in_flight = true;
 
-        // 6. Commit succeeded: promote live nodes to clean OnDisc state and rebuild committed snapshots!
-        let live_set: HashSet<u64> = live_inos.iter().copied().collect();
+        Ok(Some(PreparedSync {
+            volume,
+            plan,
+            snapshot,
+            inflight_files,
+        }))
+    }
+
+    /// Phase 3 of 3-phase lock-free sync: restore `UdfVolume<D>`, clean up frozen snapshot files,
+    /// and promote only nodes that were NOT concurrently modified during the background burn!
+    pub fn finish_sync(&mut self, completed: CompletedSync<D>) -> Result<SyncReport> {
+        self.volume = Some(completed.volume);
+        self.sync_in_flight = false;
+
+        for p in &completed.inflight_files {
+            let _ = fs::remove_file(p);
+        }
+        for n in self.nodes.values_mut() {
+            n.frozen_for_sync = false;
+        }
+
+        let (outcome, new_vol_info) = match completed.result {
+            Ok(v) => v,
+            Err(e) => {
+                self.maybe_persist_journal();
+                return Err(e);
+            }
+        };
+
+        self.vol_info = new_vol_info;
+        for &v in &completed.snapshot.overwritten_v_lbns {
+            self.read_cache.invalidate_v_lbn(v);
+        }
+        for &v in &completed.snapshot.freed_v_lbns {
+            self.read_cache.invalidate_v_lbn(v);
+        }
+
+        let snap = completed.snapshot;
+        let burned_set: HashSet<u64> = snap.live_inos.iter().copied().collect();
+
+        // Rebuild committed_nodes & committed_dirs strictly from what was ACTUALLY burned in this batch!
+        // Any concurrent Finder mutations made while the burn ran stay dirty for the next batch.
         let mut new_committed_nodes: HashMap<u32, (String, VFileType)> = HashMap::new();
-
-        for &ino in &live_inos {
+        for &ino in &snap.live_inos {
             let (v_lbn, uid) = outcome.identities[&ino];
-            let cur_path = self.full_path(ino).unwrap_or_else(|| "/".into());
-            let kind = self.nodes[&ino].kind;
+            let burned_path = snap.burned_paths[&ino].clone();
+            let kind = snap.burned_kinds[&ino];
             if ino != ROOT_INO {
-                new_committed_nodes.insert(v_lbn, (cur_path.clone(), kind));
+                new_committed_nodes.insert(v_lbn, (burned_path.clone(), kind));
             }
             if let Some(node) = self.nodes.get_mut(&ino) {
                 node.origin_v_lbn = Some(v_lbn);
                 node.origin_unique_id = Some(uid);
-                node.origin_disc_path = Some(cur_path);
-                node.content_dirty = false;
-                if kind == VFileType::RegularFile {
-                    if let Some(FileBacking::StagedFile(sp)) = node.backing.take() {
-                        // Reuse the staged temp file as read cache!
-                        node.backing = Some(FileBacking::OnDisc {
-                            cached_file: Some(sp),
-                        });
+                node.origin_disc_path = Some(burned_path);
+
+                let burned_ver = snap.burned_versions[&ino];
+                if kind == VFileType::RegularFile && node.content_version == burned_ver {
+                    node.content_dirty = false;
+                    if let Some(FileBacking::StagedFile(sp)) = &node.backing {
+                        let _ = fs::remove_file(sp);
+                        node.backing = Some(FileBacking::OnDisc);
                     }
                 }
             }
         }
 
         let mut new_committed_dirs: HashMap<u32, CommittedDirState> = HashMap::new();
-        for &ino in &live_inos {
-            let n = &self.nodes[&ino];
-            if n.kind != VFileType::Directory {
-                continue;
-            }
-            let dir_v = n.origin_v_lbn.unwrap();
-            let parent_v = self.nodes[&n.parent].origin_v_lbn.unwrap_or(self.root_v_lbn);
+        for (&dir_ino, children) in &snap.burned_dir_children {
+            let dir_v = outcome.identities[&dir_ino].0;
+            let parent_ino = snap.burned_dir_parents[&dir_ino];
+            let parent_v = outcome
+                .identities
+                .get(&parent_ino)
+                .map(|&(v, _)| v)
+                .unwrap_or(self.root_v_lbn);
             let mut child_map = BTreeMap::new();
-            for (cname, &cino) in &n.children {
-                if !live_set.contains(&cino) {
-                    continue;
-                }
-                let child = &self.nodes[&cino];
-                if let Some(cv) = child.origin_v_lbn {
-                    child_map.insert(cname.clone(), (cv, child.kind));
+            for (cname, cino, ckind) in children {
+                if let Some(&(cv, _)) = outcome.identities.get(cino) {
+                    child_map.insert(cname.clone(), (cv, *ckind));
                 }
             }
             new_committed_dirs.insert(
@@ -1545,35 +2091,26 @@ impl<D: OpticalDevice> OverlayFs<D> {
             );
         }
 
-        // 7. Scrub stale disc identities from any nodes remaining inside ephemeral subtrees (e.g. `.Trashes`)
-        //    so dragging an item back out of Trash after sync never references a freed VAT slot!
-        let ephemeral_inos: Vec<u64> = self
+        // Scrub freed VAT identities from nodes sitting inside ephemeral subtrees (e.g. `.Trashes`)
+        let freed_set: HashSet<u32> = snap.freed_v_lbns.iter().copied().collect();
+        let non_burned_inos: Vec<u64> = self
             .nodes
             .keys()
             .copied()
-            .filter(|ino| !live_set.contains(ino))
+            .filter(|ino| !burned_set.contains(ino))
             .collect();
-        for ino in ephemeral_inos {
+        for ino in non_burned_inos {
             if let Some(node) = self.nodes.get_mut(&ino) {
-                if node.origin_v_lbn.is_some() {
-                    node.origin_v_lbn = None;
-                    node.origin_unique_id = None;
-                    node.origin_disc_path = None;
-                    if node.kind == VFileType::RegularFile {
-                        match node.backing.take() {
-                            Some(FileBacking::OnDisc {
-                                cached_file: Some(cp),
-                            }) => {
-                                node.backing = Some(FileBacking::StagedFile(cp));
-                                node.content_dirty = true;
-                            }
-                            Some(FileBacking::OnDisc { cached_file: None }) => {
-                                node.backing = Some(FileBacking::EphemeralRam(Vec::new()));
-                                node.size = 0;
-                            }
-                            other => {
-                                node.backing = other;
-                            }
+                if let Some(ov) = node.origin_v_lbn {
+                    if freed_set.contains(&ov) {
+                        node.origin_v_lbn = None;
+                        node.origin_unique_id = None;
+                        node.origin_disc_path = None;
+                        if node.kind == VFileType::RegularFile
+                            && matches!(node.backing, Some(FileBacking::OnDisc))
+                        {
+                            node.backing = Some(FileBacking::EphemeralRam(Vec::new()));
+                            node.size = 0;
                         }
                     }
                 }
@@ -1582,11 +2119,19 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
         self.committed_nodes = new_committed_nodes;
         self.committed_dirs = new_committed_dirs;
-        self.last_write_at = None;
+
+        if self.pending_summary().is_dirty() {
+            // Concurrent Finder mutations arrived during the burn -> schedule next auto-sync!
+            self.last_write_at = Some(Instant::now());
+            self.maybe_persist_journal();
+        } else {
+            self.last_write_at = None;
+            let _ = fs::remove_file(self.staging_dir.join(JOURNAL_FILENAME));
+        }
 
         Ok(SyncReport {
-            ops_committed: if logical_change_count > 0 {
-                logical_change_count
+            ops_committed: if snap.logical_change_count > 0 {
+                snap.logical_change_count
             } else {
                 outcome.ops_committed
             },
@@ -1595,6 +2140,21 @@ impl<D: OpticalDevice> OverlayFs<D> {
             new_nwa: self.vol_info.next_writable_address,
             free_blocks: self.vol_info.free_blocks,
         })
+    }
+
+    /// Synchronous convenience wrapper executing all 3 phases (`prepare_sync` -> `execute` -> `finish_sync`).
+    pub fn sync_to_disc(&mut self) -> Result<SyncReport> {
+        let Some(prepared) = self.prepare_sync()? else {
+            return Ok(SyncReport {
+                ops_committed: 0,
+                bytes_written: 0,
+                new_vat_lba: self.vol_info.vat_icb_lba,
+                new_nwa: self.vol_info.next_writable_address,
+                free_blocks: self.vol_info.free_blocks,
+            });
+        };
+        let completed = prepared.execute();
+        self.finish_sync(completed)
     }
 
     /// Flush all pending writes, optionally close session / finalize disc, and optionally eject tray.
@@ -1609,15 +2169,14 @@ impl<D: OpticalDevice> OverlayFs<D> {
         Ok(report)
     }
 
-    /// Run only the post-sync hardware steps (close session / finalize / eject tray), used when
-    /// the caller already synced and unmounted the VFS mountpoint cleanly.
+    /// Run only the post-sync hardware steps (close session / finalize / eject tray).
     pub fn finish_eject(&mut self, close_session: bool, finalize: bool, eject_tray: bool) -> Result<()> {
         if close_session || finalize {
-            self.vol_mut().close_session(finalize)?;
-            self.vol_info = self.vol_mut().info()?;
+            self.vol_mut()?.close_session(finalize)?;
+            self.vol_info = self.vol_mut()?.info()?;
         }
         if eject_tray {
-            self.vol_mut()
+            self.vol_mut()?
                 .device()
                 .eject()
                 .map_err(macudf_udf::UdfError::Mmc)?;
