@@ -98,7 +98,19 @@ impl SenseData {
     }
 
     pub fn is_becoming_ready(&self) -> bool {
-        self.sense_key == 0x2 && self.asc == 0x04 && matches!(self.ascq, 0x01 | 0x07 | 0x08)
+        self.sense_key == 0x2 && self.asc == 0x04 && matches!(self.ascq, 0x00 | 0x01 | 0x04 | 0x07 | 0x08)
+    }
+
+    pub fn is_invalid_cdb_field(&self) -> bool {
+        self.sense_key == 0x5 && self.asc == 0x24 && self.ascq == 0x00
+    }
+
+    pub fn is_invalid_param_list(&self) -> bool {
+        self.sense_key == 0x5 && self.asc == 0x26 && self.ascq == 0x00
+    }
+
+    pub fn is_incomplete_track(&self) -> bool {
+        self.sense_key == 0x5 && self.asc == 0x72 && self.ascq == 0x03
     }
 
     pub fn is_no_medium(&self) -> bool {

@@ -285,15 +285,34 @@ impl<T: ScsiTransport> OpticalDevice for MmcDrive<T> {
         let current = self.read_write_params()?;
         let mut payload = cdb::build_incremental_write_params_payload(&current, media);
         let cdb = cdb::cdb_mode_select_10(payload.len() as u16);
-        self.exec_checked(
+        match self.exec_checked(
             "MODE SELECT(10) Page 0x05",
             &cdb,
             &mut payload,
             DataDirection::Write,
             15_000,
             3,
-        )?;
-        Ok(())
+        ) {
+            Ok(_) => Ok(()),
+            Err(MmcError::ScsiCheckCondition {
+                sense: Some(ref s), ..
+            }) if s.is_invalid_param_list() => {
+                // Fallback for legacy drives that reject BUFE or LS_V optional bits
+                let mut fallback =
+                    cdb::build_incremental_write_params_payload_opts(&current, media, false, false);
+                let cdb_fb = cdb::cdb_mode_select_10(fallback.len() as u16);
+                self.exec_checked(
+                    "MODE SELECT(10) Page 0x05 (fallback)",
+                    &cdb_fb,
+                    &mut fallback,
+                    DataDirection::Write,
+                    15_000,
+                    3,
+                )?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8]) -> Result<()> {
@@ -353,7 +372,7 @@ impl<T: ScsiTransport> OpticalDevice for MmcDrive<T> {
                 &mut slice,
                 DataDirection::Write,
                 60_000,
-                10,
+                60,
             )?;
             if let Some(ref p) = self.progress {
                 p.add_done(byte_len as u64);
@@ -366,29 +385,64 @@ impl<T: ScsiTransport> OpticalDevice for MmcDrive<T> {
     }
 
     fn synchronize_cache(&mut self) -> Result<()> {
-        let cdb = cdb::cdb_synchronize_cache(false);
-        self.exec_checked(
+        // Use IMMED=1 + TEST UNIT READY polling to prevent USB-SATA bridge 30s bulk timeouts;
+        // fall back to synchronous IMMED=0 only if a drive rejects IMMED=1.
+        let cdb_immed = cdb::cdb_synchronize_cache(true);
+        match self.exec_checked(
             "SYNCHRONIZE CACHE",
-            &cdb,
+            &cdb_immed,
             &mut [],
             DataDirection::None,
-            180_000,
+            30_000,
             3,
-        )?;
-        self.wait_ready(120)
+        ) {
+            Ok(_) => self.wait_ready(180),
+            Err(MmcError::ScsiCheckCondition {
+                sense: Some(ref s), ..
+            }) if s.is_invalid_cdb_field() => {
+                let cdb_sync = cdb::cdb_synchronize_cache(false);
+                self.exec_checked(
+                    "SYNCHRONIZE CACHE",
+                    &cdb_sync,
+                    &mut [],
+                    DataDirection::None,
+                    180_000,
+                    3,
+                )?;
+                self.wait_ready(120)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn close_track_or_session(&mut self, func: CloseFunction, track_num: u16) -> Result<()> {
-        let cdb = cdb::cdb_close_track_session(func, track_num, false);
-        self.exec_checked(
+        // Use IMMED=1 + TEST UNIT READY polling to prevent USB-SATA bridge resets during 20-60s lead-out burns.
+        let cdb_immed = cdb::cdb_close_track_session(func, track_num, true);
+        match self.exec_checked(
             "CLOSE TRACK/SESSION",
-            &cdb,
+            &cdb_immed,
             &mut [],
             DataDirection::None,
-            300_000,
+            30_000,
             3,
-        )?;
-        self.wait_ready(240)
+        ) {
+            Ok(_) => self.wait_ready(300),
+            Err(MmcError::ScsiCheckCondition {
+                sense: Some(ref s), ..
+            }) if s.is_invalid_cdb_field() => {
+                let cdb_sync = cdb::cdb_close_track_session(func, track_num, false);
+                self.exec_checked(
+                    "CLOSE TRACK/SESSION",
+                    &cdb_sync,
+                    &mut [],
+                    DataDirection::None,
+                    300_000,
+                    3,
+                )?;
+                self.wait_ready(240)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn prevent_medium_removal(&mut self, prevent: bool) -> Result<()> {

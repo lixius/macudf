@@ -59,6 +59,9 @@ pub struct VolumeInfo {
     pub next_writable_address: u32,
     pub free_blocks: u32,
     pub closed: bool,
+    pub num_sessions: u16,
+    pub active_track: u16,
+    pub session_open: bool,
 }
 
 /// A batch of mutations staged in memory and committed as ONE sequential write + ONE VAT update!
@@ -637,6 +640,8 @@ impl<D: OpticalDevice> UdfVolume<D> {
             ),
             None => (self.vds.volume_label.clone(), UDF_REV_201, 0, 0, 1),
         };
+        let closed = disc.disc_status == DiscStatus::Complete || !track.nwa_valid;
+        let session_open = !closed && !track.blank;
         Ok(VolumeInfo {
             label,
             is_vat: self.vat.is_some(),
@@ -649,7 +654,10 @@ impl<D: OpticalDevice> UdfVolume<D> {
             num_dirs,
             next_writable_address: track.next_writable_address,
             free_blocks: track.free_blocks,
-            closed: disc.disc_status == DiscStatus::Complete || !track.nwa_valid,
+            closed,
+            num_sessions: disc.num_sessions.max(1),
+            active_track: track.track_number.max(1),
+            session_open,
         })
     }
 
@@ -1318,7 +1326,22 @@ impl<D: OpticalDevice> UdfVolume<D> {
             } else {
                 CloseFunction::CloseSession
             };
-            self.device.close_track_or_session(func, track.track_number)?;
+            match self
+                .device
+                .close_track_or_session(func, track.track_number)
+            {
+                Ok(()) => {}
+                Err(macudf_mmc::MmcError::ScsiCheckCondition {
+                    sense: Some(ref s), ..
+                }) if s.is_incomplete_track() && track.nwa_valid && !track.blank => {
+                    // Some DVD-R / DVD+R drives require closing the open track before closing the session
+                    self.device
+                        .close_track_or_session(CloseFunction::CloseTrack, track.track_number)?;
+                    self.device
+                        .close_track_or_session(func, track.track_number)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         if let Some(p) = self.device.progress() {
             p.clear();

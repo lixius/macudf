@@ -274,6 +274,17 @@ pub fn build_incremental_write_params_payload(
     current: &WriteParameters,
     media: MediaProfile,
 ) -> Vec<u8> {
+    build_incremental_write_params_payload_opts(current, media, true, true)
+}
+
+/// Configurable MODE SELECT(10) Page 0x05 builder allowing fallback without optional BUFE / LS_V flags
+/// on legacy optical drives that reject them with SK=0x05 ASC=0x26 ASCQ=0x00.
+pub fn build_incremental_write_params_payload_opts(
+    current: &WriteParameters,
+    media: MediaProfile,
+    enable_bufe: bool,
+    enable_link_size: bool,
+) -> Vec<u8> {
     let mut page = current.raw_page.clone();
     if page.len() < 52 {
         page.resize(52, 0);
@@ -282,15 +293,15 @@ pub fn build_incremental_write_params_payload(
     }
     // Clear PS (Parameters Savable) bit for MODE SELECT
     page[0] &= 0x3F;
-    // Byte 2: BUFE=1 (bit 6, Buffer Underrun Free Recording), TestWrite=0, WriteType=0x00 (Packet/Incremental)
-    page[2] = 0x40;
+    // Byte 2: BUFE (bit 6, Buffer Underrun Free Recording), TestWrite=0, WriteType=0x00 (Packet/Incremental)
+    page[2] = if enable_bufe { 0x40 } else { 0x00 };
     // Byte 3: Multi-session = 11b (next session allowed), FP = 0 (variable packet), Copy = 0, Track Mode = 4 (Data) or 5 (Incremental Data on CD)
     let track_mode = if media.is_cd() { 0x05 } else { 0x04 };
     page[3] = (0x03 << 6) | track_mode;
     // Byte 4: Data Block Type = 8 (Mode 1, 2048-byte user data)
     page[4] = 0x08;
-    // Byte 5: Link Size (DVD-R uses 0x10 = 16 sectors when LS_V is set, CD-R uses 0x07 or 0)
-    if media.is_dvd() {
+    // Byte 5: Link Size (DVD-R uses 0x10 = 16 sectors when LS_V is set, CD-R uses 0)
+    if media.is_dvd() && enable_link_size {
         page[2] |= 0x20; // LS_V = 1
         page[5] = 0x10;
     } else {

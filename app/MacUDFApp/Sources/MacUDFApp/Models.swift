@@ -75,8 +75,13 @@ struct ActiveMountInfo: Codable, Sendable {
     let fallbackReason: String?
     let readOnly: Bool
     let isVat: Bool
+    let numSessions: Int?
+    let activeTrack: Int?
+    let sessionState: String?
     let totalBytes: UInt64
     let usedBytes: UInt64
+    let liveDataBytes: UInt64?
+    let overheadBytes: UInt64?
     let freeBytes: UInt64
     let stagedBytes: UInt64
     let dirtyCount: Int
@@ -93,8 +98,13 @@ struct ActiveMountInfo: Codable, Sendable {
         case fallbackReason = "fallback_reason"
         case readOnly = "read_only"
         case isVat = "is_vat"
+        case numSessions = "num_sessions"
+        case activeTrack = "active_track"
+        case sessionState = "session_state"
         case totalBytes = "total_bytes"
         case usedBytes = "used_bytes"
+        case liveDataBytes = "live_data_bytes"
+        case overheadBytes = "overhead_bytes"
         case freeBytes = "free_bytes"
         case stagedBytes = "staged_bytes"
         case dirtyCount = "dirty_count"

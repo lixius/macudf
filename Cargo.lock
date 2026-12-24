@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "macudf-cli"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "macudf-mmc",
  "macudf-mount",
@@ -14,11 +14,11 @@ dependencies = [
 
 [[package]]
 name = "macudf-mmc"
-version = "0.2.3"
+version = "0.3.0"
 
 [[package]]
 name = "macudf-mount"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "macudf-mmc",
  "macudf-udf",
@@ -27,14 +27,14 @@ dependencies = [
 
 [[package]]
 name = "macudf-udf"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "macudf-mmc",
 ]
 
 [[package]]
 name = "macudf-vfs"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "macudf-mmc",
  "macudf-udf",

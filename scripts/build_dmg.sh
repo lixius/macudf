@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${MACUDF_VERSION:-0.2.3}"
+VERSION="${MACUDF_VERSION:-0.3.0}"
 ARCH="$(uname -m)"
 
 INSTALL_APPLICATIONS=0 MACUDF_VERSION="$VERSION" "$ROOT_DIR/scripts/build_app.sh"

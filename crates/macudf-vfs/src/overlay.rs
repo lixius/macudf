@@ -222,6 +222,19 @@ impl<D: OpticalDevice> OverlayFs<D> {
         self.read_only
     }
 
+    /// Total payload bytes of currently visible (non-deleted, non-ephemeral) files already recorded on disc.
+    pub fn live_on_disc_bytes(&self) -> u64 {
+        self.nodes
+            .values()
+            .filter(|n| {
+                !n.ephemeral
+                    && n.kind == VFileType::RegularFile
+                    && matches!(n.backing, Some(FileBacking::OnDisc { .. }))
+            })
+            .map(|n| n.size)
+            .sum()
+    }
+
     pub fn last_write_instant(&self) -> Option<Instant> {
         self.last_write_at
     }

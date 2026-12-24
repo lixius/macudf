@@ -338,9 +338,22 @@ fn build_status_json(state: &DaemonState) -> String {
         let fs_guard = act.mounted.fs().lock().unwrap();
         let vi = fs_guard.volume_info();
         let pending = fs_guard.pending_summary();
-        let total_bytes = (vi.partition_length as u64).max(vi.free_blocks as u64) * SECTOR_SIZE as u64;
+        let disc_sectors = (vi.partition_start as u64 + vi.partition_length as u64)
+            .max(vi.next_writable_address as u64 + vi.free_blocks as u64);
+        let total_bytes = disc_sectors * SECTOR_SIZE as u64;
+        let raw_free_bytes = vi.free_blocks as u64 * SECTOR_SIZE as u64;
+        let physical_used_bytes = total_bytes.saturating_sub(raw_free_bytes);
+        let live_data_bytes = fs_guard.live_on_disc_bytes().min(physical_used_bytes);
+        let overhead_bytes = physical_used_bytes.saturating_sub(live_data_bytes);
         let free_bytes = fs_guard.estimated_free_bytes();
         let used_bytes = total_bytes.saturating_sub(free_bytes);
+        let session_state = if vi.closed {
+            "finalized"
+        } else if vi.session_open {
+            "open"
+        } else {
+            "closed_appendable"
+        };
 
         let mut changes_arr = String::from("[");
         let mut first = true;
@@ -373,7 +386,7 @@ fn build_status_json(state: &DaemonState) -> String {
         changes_arr.push(']');
 
         format!(
-            "{{\"drive_name\":{},\"media_profile\":{},\"label\":{},\"mountpoint\":{},\"backend\":{},\"fallback_reason\":{},\"read_only\":{},\"is_vat\":{},\"total_bytes\":{total_bytes},\"used_bytes\":{used_bytes},\"free_bytes\":{free_bytes},\"staged_bytes\":{},\"dirty_count\":{},\"is_syncing\":{},\"auto_sync_secs\":{},\"vat_lba\":{},\"nwa\":{},\"changes\":{changes_arr}}}",
+            "{{\"drive_name\":{},\"media_profile\":{},\"label\":{},\"mountpoint\":{},\"backend\":{},\"fallback_reason\":{},\"read_only\":{},\"is_vat\":{},\"num_sessions\":{},\"active_track\":{},\"session_state\":{},\"total_bytes\":{total_bytes},\"used_bytes\":{used_bytes},\"live_data_bytes\":{live_data_bytes},\"overhead_bytes\":{overhead_bytes},\"free_bytes\":{free_bytes},\"staged_bytes\":{},\"dirty_count\":{},\"is_syncing\":{},\"auto_sync_secs\":{},\"vat_lba\":{},\"nwa\":{},\"changes\":{changes_arr}}}",
             json_escape(&act.drive_name),
             json_escape(&act.media_profile),
             json_escape(&vi.label),
@@ -385,6 +398,9 @@ fn build_status_json(state: &DaemonState) -> String {
             },
             fs_guard.is_read_only(),
             vi.is_vat,
+            vi.num_sessions,
+            vi.active_track,
+            json_escape(session_state),
             pending.total_staged_bytes,
             pending.change_count(),
             act.is_syncing,

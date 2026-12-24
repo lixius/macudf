@@ -463,14 +463,52 @@ struct MacFuseSetupBanner: View {
     }
 }
 
+struct SegmentedCapacityBar: View {
+    let totalBytes: UInt64
+    let liveDataBytes: UInt64
+    let overheadBytes: UInt64
+    let stagedBytes: UInt64
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let total = Double(max(1, totalBytes))
+            let rawLive = liveDataBytes > 0 ? max(3.0, w * (Double(liveDataBytes) / total)) : 0
+            let rawOverhead = overheadBytes > 0 ? max(3.0, w * (Double(overheadBytes) / total)) : 0
+            let rawStaged = stagedBytes > 0 ? max(3.0, w * (Double(stagedBytes) / total)) : 0
+            let sum = rawLive + rawOverhead + rawStaged
+            let scale = sum > w ? (w / sum) : 1.0
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.08))
+                HStack(spacing: 0) {
+                    if rawLive > 0 {
+                        Rectangle()
+                            .fill(Color.accentColor)
+                            .frame(width: rawLive * scale)
+                    }
+                    if rawOverhead > 0 {
+                        Rectangle()
+                            .fill(Color.orange)
+                            .frame(width: rawOverhead * scale)
+                    }
+                    if rawStaged > 0 {
+                        Rectangle()
+                            .fill(Color.green)
+                            .frame(width: rawStaged * scale)
+                    }
+                }
+                .clipShape(Capsule())
+            }
+        }
+        .frame(height: 8)
+    }
+}
+
 struct MountedDiscSection: View {
     @ObservedObject var controller: MacUDFController
     let active: ActiveMountInfo
-
-    var usedFraction: Double {
-        guard active.totalBytes > 0 else { return 0 }
-        return min(1.0, Double(active.usedBytes) / Double(active.totalBytes))
-    }
 
     var shortBackendLabel: String {
         if active.backend.contains("macFUSE") {
@@ -479,7 +517,42 @@ struct MountedDiscSection: View {
         return "内置 NFSv3"
     }
 
+    var liveDataBytes: UInt64 {
+        active.liveDataBytes ?? active.usedBytes
+    }
+
+    var overheadBytes: UInt64 {
+        active.overheadBytes ?? 0
+    }
+
+    var sessionBadgeInfo: (text: String, color: Color, tooltip: String) {
+        let sessions = active.numSessions ?? 1
+        let track = active.activeTrack ?? 1
+        switch active.sessionState {
+        case "finalized":
+            return (
+                "已封盘只读",
+                .red,
+                "光盘已终结封盘（共 \(sessions) 个会话），不可再追加写入。"
+            )
+        case "open":
+            return (
+                "S\(sessions) 会话开放",
+                .orange,
+                "当前位于第 \(sessions) 会话（Track #\(track)），会话尚未关闭。可继续零损耗追加；如需拿去 Windows 续写或老设备读取，请使用「兼容弹出（关会话）」。"
+            )
+        default:
+            let closedCount = max(1, sessions - 1)
+            return (
+                "会话已关 · 可追加",
+                .green,
+                "已有 \(closedCount) 个会话标准关闭，Windows 与其他 Mac 可直接读写；当前位于空白 Track #\(track)，继续写入将自动开启第 \(sessions) 会话。"
+            )
+        }
+    }
+
     var body: some View {
+        let sess = sessionBadgeInfo
         VStack(alignment: .leading, spacing: 10) {
             // Disc Info & Capacity Card
             CardContainer {
@@ -503,7 +576,7 @@ struct MountedDiscSection: View {
                         .controlSize(.small)
                     }
 
-                    // Subtle status chips
+                    // Status chips: Backend + Session state + VAT
                     HStack(spacing: 6) {
                         Text(shortBackendLabel)
                             .font(.caption2.weight(.medium))
@@ -512,21 +585,13 @@ struct MountedDiscSection: View {
                             .padding(.vertical, 3)
                             .background(Color.primary.opacity(0.06), in: Capsule())
 
-                        if active.readOnly {
-                            Text("只读")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.red)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.red.opacity(0.12), in: Capsule())
-                        } else {
-                            Text("可追加读写")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.green)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.green.opacity(0.12), in: Capsule())
-                        }
+                        Text(sess.text)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(sess.color)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(sess.color.opacity(0.12), in: Capsule())
+                            .help(sess.tooltip)
 
                         Spacer()
                         if let vat = active.vatLba {
@@ -543,19 +608,46 @@ struct MountedDiscSection: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    // Capacity bar
-                    VStack(alignment: .leading, spacing: 5) {
-                        ProgressView(value: usedFraction)
-                            .tint(.accentColor)
+                    // Multi-segment color-coded capacity bar
+                    VStack(alignment: .leading, spacing: 6) {
+                        SegmentedCapacityBar(
+                            totalBytes: active.totalBytes,
+                            liveDataBytes: liveDataBytes,
+                            overheadBytes: overheadBytes,
+                            stagedBytes: active.stagedBytes
+                        )
+                        .help("蓝色：当前有效文件占用；橙色：会话引导区间隔、300扇区补齐、UDF 元数据及已删除文件历史扇区；绿色：尚未刻录的暂存文件。")
+
+                        HStack(spacing: 8) {
+                            HStack(spacing: 4) {
+                                Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                                Text("文件 \(formatBytes(liveDataBytes))")
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 4) {
+                                Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                Text("补齐/开销 \(formatBytes(overheadBytes))")
+                                    .foregroundStyle(.secondary)
+                            }
+                            if active.stagedBytes > 0 {
+                                HStack(spacing: 4) {
+                                    Circle().fill(Color.green).frame(width: 6, height: 6)
+                                    Text("待刻录 \(formatBytes(active.stagedBytes))")
+                                        .foregroundStyle(.green)
+                                        .fontWeight(.medium)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+
                         HStack {
                             Text("可用 \(formatBytes(active.freeBytes))")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.primary)
+                                .fontWeight(.medium)
                             Spacer()
-                            if active.stagedBytes > 0 {
-                                Text("待刻录 \(formatBytes(active.stagedBytes))")
-                                    .foregroundStyle(Color.accentColor)
-                                    .fontWeight(.medium)
-                            }
                             Text("共 \(formatBytes(active.totalBytes))")
                                 .foregroundStyle(.tertiary)
                         }

@@ -265,6 +265,18 @@ fn dispatch_with_device<D: OpticalDevice + Send + 'static>(
             println!("UDF Revision:      0x{:04X}", info.udf_revision);
             println!("VAT Mode:          {}", info.is_vat);
             println!("Closed/Finalized:  {}", info.closed);
+            println!(
+                "Session Status:    {} (sessions={}, active_track={})",
+                if info.closed {
+                    "Finalized (Read-Only)"
+                } else if info.session_open {
+                    "Open (Unclosed)"
+                } else {
+                    "Closed & Appendable"
+                },
+                info.num_sessions,
+                info.active_track
+            );
             println!("Partition Start:   LBA {}", info.partition_start);
             println!("Partition Length:  {} sectors", info.partition_length);
             println!("Latest VAT ICB:    LBA {:?}", info.vat_icb_lba);
