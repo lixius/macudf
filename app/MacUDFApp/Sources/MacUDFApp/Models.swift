@@ -135,11 +135,14 @@ struct ActiveMountInfo: Codable, Sendable {
 struct ExportStagingResponse: Codable, Sendable {
     let ok: Bool
     let error: String?
+    let warning: String?
     let exportedCount: Int?
+    let failedCount: Int?
 
     enum CodingKeys: String, CodingKey {
-        case ok, error
+        case ok, error, warning
         case exportedCount = "exported_count"
+        case failedCount = "failed_count"
     }
 }
 

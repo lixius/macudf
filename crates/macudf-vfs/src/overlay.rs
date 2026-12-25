@@ -295,28 +295,97 @@ fn random_session_tag() -> String {
     format!("{mixed:08x}")
 }
 
+/// Outcome summary of a lock-free staging export batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StagingExportReport {
+    pub exported: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
 /// Execute a previously snapshotted staging export plan WITHOUT holding `Mutex<OverlayFs>`.
-/// Uses `create_new(true)` so existing files or dangling symlinks in `dest_dir` are never clobbered.
-pub fn execute_staging_export(plan: &[(PathBuf, Vec<String>)], dest_dir: &Path) -> Result<usize> {
+/// Uses `create_new(true)` + `symlink_metadata` so existing files or dangling symlinks in
+/// `dest_dir` are never clobbered, and continues exporting remaining files if one file fails
+/// (e.g. concurrently removed by a sync or individual I/O failure).
+pub fn execute_staging_export(
+    plan: &[(PathBuf, Vec<String>)],
+    dest_dir: &Path,
+) -> Result<StagingExportReport> {
     fs::create_dir_all(dest_dir)?;
-    let mut exported = 0usize;
+    let mut report = StagingExportReport::default();
     for (src, rel_parts) in plan {
-        if !src.is_file() || rel_parts.is_empty() {
+        if rel_parts.is_empty() {
             continue;
         }
-        let target = make_unique_export_path(dest_dir, rel_parts);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+        let mut src_file = match File::open(src) {
+            Ok(f) => f,
+            Err(e) => {
+                report.failed += 1;
+                if report.errors.len() < 8 {
+                    report
+                        .errors
+                        .push(format!("{}: {e}", rel_parts.join("/")));
+                }
+                continue;
+            }
+        };
+        if !src_file.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
         }
-        let mut src_file = File::open(src)?;
-        let mut dst_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)?;
-        std::io::copy(&mut src_file, &mut dst_file)?;
-        exported += 1;
+
+        let mut opened: Option<(PathBuf, File)> = None;
+        let mut open_err: Option<std::io::Error> = None;
+        for attempt in 0..16 {
+            let target = make_unique_export_path(dest_dir, rel_parts, attempt);
+            if let Some(parent) = target.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    open_err = Some(e);
+                    break;
+                }
+            }
+            match OpenOptions::new().write(true).create_new(true).open(&target) {
+                Ok(f) => {
+                    opened = Some((target, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open_err = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    open_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        let Some((target, mut dst_file)) = opened else {
+            report.failed += 1;
+            if report.errors.len() < 8 {
+                let msg = open_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unable to allocate unique destination filename".into());
+                report
+                    .errors
+                    .push(format!("{}: {msg}", rel_parts.join("/")));
+            }
+            continue;
+        };
+
+        if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+            drop(dst_file);
+            let _ = fs::remove_file(&target);
+            report.failed += 1;
+            if report.errors.len() < 8 {
+                report
+                    .errors
+                    .push(format!("{}: {e}", rel_parts.join("/")));
+            }
+            continue;
+        }
+        report.exported += 1;
     }
-    Ok(exported)
+    Ok(report)
 }
 
 fn now_unix_secs() -> i64 {
@@ -444,7 +513,7 @@ fn count_staged_files_in_manifests(staging_dir: &Path) -> usize {
     staged_set.len()
 }
 
-fn make_unique_export_path(dest_dir: &Path, rel_parts: &[String]) -> PathBuf {
+fn make_unique_export_path(dest_dir: &Path, rel_parts: &[String], start_offset: usize) -> PathBuf {
     let mut dir = dest_dir.to_path_buf();
     for part in &rel_parts[..rel_parts.len().saturating_sub(1)] {
         dir.push(part);
@@ -453,21 +522,26 @@ fn make_unique_export_path(dest_dir: &Path, rel_parts: &[String]) -> PathBuf {
         .last()
         .cloned()
         .unwrap_or_else(|| "recovered_file".into());
-    let candidate = dir.join(&file_name);
-    if !candidate.exists() {
-        return candidate;
+    if start_offset == 0 {
+        let candidate = dir.join(&file_name);
+        // Use symlink_metadata (lstat) rather than exists() so dangling symlinks are detected
+        // and never passed to OpenOptions::create_new(true) only to fail with AlreadyExists!
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
     }
     let (stem, ext) = match file_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
         _ => (file_name, String::new()),
     };
-    for idx in 2..=9999 {
+    let start_idx = 2usize.saturating_add(start_offset);
+    for idx in start_idx..=start_idx.saturating_add(9999) {
         let alt = dir.join(format!("{stem}_{idx}{ext}"));
-        if !alt.exists() {
+        if fs::symlink_metadata(&alt).is_err() {
             return alt;
         }
     }
-    dir.join(format!("{stem}_{}{ext}", now_unix_secs()))
+    dir.join(format!("{stem}_{}_{start_offset}{ext}", now_unix_secs()))
 }
 
 /// Overlay POSIX virtual filesystem over `UdfVolume<D>`:
@@ -504,6 +578,7 @@ pub struct OverlayFs<D: OpticalDevice> {
     nodes: HashMap<u64, VNode>,
     committed_dirs: HashMap<u32, CommittedDirState>,
     committed_nodes: HashMap<u32, (String, VFileType)>,
+    deferred_stale_stage_files: Vec<PathBuf>,
     read_cache: ReadChunkCache,
     last_write_at: Option<Instant>,
 }
@@ -598,6 +673,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
             nodes: HashMap::new(),
             committed_dirs: HashMap::new(),
             committed_nodes: HashMap::new(),
+            deferred_stale_stage_files: Vec::new(),
             read_cache: ReadChunkCache::new(),
             last_write_at: None,
         };
@@ -877,7 +953,11 @@ impl<D: OpticalDevice> OverlayFs<D> {
     /// Convenience synchronous wrapper exporting all staged files to `dest_dir`.
     pub fn export_staging_files(&self, dest_dir: &Path) -> Result<usize> {
         let plan = self.plan_staging_export();
-        execute_staging_export(&plan, dest_dir)
+        let report = execute_staging_export(&plan, dest_dir)?;
+        if report.exported == 0 && report.failed > 0 {
+            return Err(VfsError::InvalidInput(report.errors.join("; ")));
+        }
+        Ok(report.exported)
     }
 
     /// Discard ONLY preserved/archived old staging files (mismatched or read-only manifests and
@@ -935,6 +1015,23 @@ impl<D: OpticalDevice> OverlayFs<D> {
             ));
         }
 
+        // Preserve inode numbers of already-committed on-disc files/dirs (keyed by origin_v_lbn)
+        // so Finder / NFSv3 / FUSE3 cached file handles do NOT go ESTALE after discarding recovery!
+        let mut existing_committed_inos: HashMap<u32, u64> = HashMap::new();
+        let mut existing_never_index_ino: Option<u64> = None;
+        for (&ino, n) in &self.nodes {
+            if ino == ROOT_INO {
+                continue;
+            }
+            if n.ephemeral_root && n.parent == ROOT_INO && n.name == ".metadata_never_index" {
+                existing_never_index_ino = Some(ino);
+            } else if !n.ephemeral_root {
+                if let Some(v_lbn) = n.origin_v_lbn {
+                    existing_committed_inos.insert(v_lbn, ino);
+                }
+            }
+        }
+
         // Safe to reload clean committed disc state since no current-session edits exist
         self.nodes.retain(|&k, _| k == ROOT_INO);
         if let Some(root) = self.nodes.get_mut(&ROOT_INO) {
@@ -942,8 +1039,22 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         self.committed_dirs.clear();
         self.committed_nodes.clear();
-        self.load_disc_tree(ROOT_INO, self.root_v_lbn, self.root_v_lbn, "/")?;
-        self.inject_ephemeral_file(ROOT_INO, ".metadata_never_index", Vec::new());
+        let mut used_inos: HashSet<u64> = HashSet::new();
+        used_inos.insert(ROOT_INO);
+        self.load_disc_tree_with_inos(
+            ROOT_INO,
+            self.root_v_lbn,
+            self.root_v_lbn,
+            "/",
+            &existing_committed_inos,
+            &mut used_inos,
+        )?;
+        self.inject_ephemeral_file_with_ino(
+            ROOT_INO,
+            ".metadata_never_index",
+            Vec::new(),
+            existing_never_index_ino.filter(|ino| !used_inos.contains(ino)),
+        );
 
         if let Ok(rd) = fs::read_dir(&self.staging_dir) {
             for entry in rd.flatten() {
@@ -957,6 +1068,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 }
             }
         }
+        self.deferred_stale_stage_files.clear();
 
         self.recovered_pending_count = 0;
         self.awaiting_recovery_confirm = false;
@@ -1161,6 +1273,28 @@ impl<D: OpticalDevice> OverlayFs<D> {
         parent_v_lbn: u32,
         disc_dir_path: &str,
     ) -> Result<()> {
+        let empty = HashMap::new();
+        let mut used = HashSet::new();
+        used.insert(ROOT_INO);
+        self.load_disc_tree_with_inos(
+            dir_ino,
+            dir_v_lbn,
+            parent_v_lbn,
+            disc_dir_path,
+            &empty,
+            &mut used,
+        )
+    }
+
+    fn load_disc_tree_with_inos(
+        &mut self,
+        dir_ino: u64,
+        dir_v_lbn: u32,
+        parent_v_lbn: u32,
+        disc_dir_path: &str,
+        reuse_inos: &HashMap<u32, u64>,
+        used_inos: &mut HashSet<u64>,
+    ) -> Result<()> {
         let entries = self.vol_mut()?.list_dir(disc_dir_path, false)?;
         let mut dir_children_state: BTreeMap<String, (u32, VFileType)> = BTreeMap::new();
 
@@ -1171,7 +1305,19 @@ impl<D: OpticalDevice> OverlayFs<D> {
             } else {
                 format!("{}/{}", disc_dir_path, entry.name)
             };
-            let ino = self.alloc_ino();
+            let ino = match reuse_inos.get(&entry.virtual_lbn).copied() {
+                Some(reused) if used_inos.insert(reused) => {
+                    if reused >= self.next_ino {
+                        self.next_ino = reused.saturating_add(1);
+                    }
+                    reused
+                }
+                _ => {
+                    let fresh = self.alloc_ino();
+                    used_inos.insert(fresh);
+                    fresh
+                }
+            };
             let mtime_sec = udf_ts_to_unix(entry.modify_time);
             let kind = if entry.is_dir {
                 VFileType::Directory
@@ -1208,7 +1354,14 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
 
             if entry.is_dir {
-                self.load_disc_tree(ino, entry.virtual_lbn, dir_v_lbn, &child_path)?;
+                self.load_disc_tree_with_inos(
+                    ino,
+                    entry.virtual_lbn,
+                    dir_v_lbn,
+                    &child_path,
+                    reuse_inos,
+                    used_inos,
+                )?;
             }
         }
 
@@ -1307,7 +1460,29 @@ impl<D: OpticalDevice> OverlayFs<D> {
         fs::rename(&tmp_path, &journal_path)?;
         self.journal_dirty = false;
         self.last_journal_flush = Some(Instant::now());
+        self.cleanup_deferred_stale_stage_files();
         Ok(())
+    }
+
+    /// Remove any superseded CoW fork stage files whose deletion was deferred because an earlier
+    /// `persist_journal()` failed, once a fresh manifest has been durably committed on disk.
+    fn cleanup_deferred_stale_stage_files(&mut self) {
+        if self.deferred_stale_stage_files.is_empty() {
+            return;
+        }
+        let live_paths: HashSet<PathBuf> = self
+            .nodes
+            .values()
+            .filter_map(|n| match n.backing.as_ref() {
+                Some(FileBacking::StagedFile(p)) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        for p in std::mem::take(&mut self.deferred_stale_stage_files) {
+            if !live_paths.contains(&p) {
+                let _ = fs::remove_file(&p);
+            }
+        }
     }
 
     fn mark_journal_dirty(&mut self) {
@@ -1615,6 +1790,16 @@ impl<D: OpticalDevice> OverlayFs<D> {
     }
 
     fn inject_ephemeral_file(&mut self, parent_ino: u64, name: &str, data: Vec<u8>) {
+        self.inject_ephemeral_file_with_ino(parent_ino, name, data, None);
+    }
+
+    fn inject_ephemeral_file_with_ino(
+        &mut self,
+        parent_ino: u64,
+        name: &str,
+        data: Vec<u8>,
+        reuse_ino: Option<u64>,
+    ) {
         if self
             .nodes
             .get(&parent_ino)
@@ -1622,7 +1807,15 @@ impl<D: OpticalDevice> OverlayFs<D> {
         {
             return;
         }
-        let ino = self.alloc_ino();
+        let ino = match reuse_ino {
+            Some(reused) => {
+                if reused >= self.next_ino {
+                    self.next_ino = reused.saturating_add(1);
+                }
+                reused
+            }
+            None => self.alloc_ino(),
+        };
         let node = VNode {
             ino,
             parent: parent_ino,
@@ -1887,12 +2080,20 @@ impl<D: OpticalDevice> OverlayFs<D> {
                         n.backing = Some(FileBacking::StagedFile(new_path.clone()));
                         n.frozen_for_sync = false;
                     }
-                    // Atomically update journal to point to `new_path` BEFORE unlinking old `p`
-                    // so crash consistency holds AND zero orphan stage_*.bin files are leaked!
+                    // Atomically update journal to point to `new_path` BEFORE unlinking old `p`.
+                    // Only remove `p` if `persist_journal()` actually succeeded! Otherwise keep `p`
+                    // intact on disk so crash recovery never hits a dangling manifest reference,
+                    // deferring cleanup until the next successful journal flush or clean sync.
                     if self.persistent_staging {
-                        let _ = self.persist_journal();
+                        if self.persist_journal().is_ok() {
+                            let _ = fs::remove_file(&p);
+                        } else {
+                            self.deferred_stale_stage_files.push(p);
+                            self.mark_journal_dirty();
+                        }
+                    } else {
+                        let _ = fs::remove_file(&p);
                     }
-                    let _ = fs::remove_file(&p);
                     Ok(Some(new_path))
                 } else {
                     Ok(Some(p))
@@ -2944,6 +3145,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
             self.journal_dirty = false;
             self.last_journal_flush = Some(Instant::now());
             let _ = fs::remove_file(self.staging_dir.join(JOURNAL_FILENAME));
+            self.cleanup_deferred_stale_stage_files();
         }
 
         Ok(SyncReport {

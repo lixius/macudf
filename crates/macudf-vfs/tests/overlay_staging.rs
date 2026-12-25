@@ -1325,3 +1325,177 @@ fn recovery_confirm_blocks_even_after_new_write_and_discard_refuses_when_session
     assert_eq!(cold.read_file("/brand_new.txt").unwrap(), b"brand new");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cow_fork_preserves_old_stage_file_when_journal_write_fails_and_cleans_up_after_flush() {
+    let root = std::env::temp_dir().join(format!(
+        "macudf-v042-cow-journal-fail-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 20_000);
+    let vol = UdfVolume::format_blank(dev, "COW_FAIL").unwrap();
+
+    let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+    let sd = ov.staging_dir().to_path_buf();
+    let f = ov.create(ROOT_INO, "doc.bin").unwrap();
+    ov.write(f.ino, 0, b"v1-original").unwrap();
+    ov.flush_journal_if_dirty();
+
+    // Find the stage file currently referenced by on-disk `pending_manifest.tsv`
+    let manifest_before = std::fs::read_to_string(sd.join("pending_manifest.tsv")).unwrap();
+    let old_stage_name = manifest_before
+        .lines()
+        .find_map(|l| {
+            let p: Vec<&str> = l.split('\t').collect();
+            if p.len() >= 8 && p[0] == "N" && p[6] == "doc.bin" {
+                Some(p[7].to_string())
+            } else {
+                None
+            }
+        })
+        .expect("old stage filename in manifest");
+    let old_stage_path = sd.join(&old_stage_name);
+    assert!(old_stage_path.is_file());
+
+    // Phase 1 freezes `doc.bin` for background burn
+    let prepared = ov.prepare_sync().unwrap().expect("prepared sync");
+
+    // Force `persist_journal()` to fail by occupying `pending_manifest.tmp` with a directory
+    let blocker_dir = sd.join("pending_manifest.tmp");
+    std::fs::create_dir(&blocker_dir).unwrap();
+
+    // Concurrent write triggers CoW fork while `persist_journal()` fails
+    ov.write(f.ino, 0, b"v2-after-fork").unwrap();
+
+    // CRITICAL: old stage file referenced by on-disk manifest MUST NOT be deleted!
+    assert!(
+        old_stage_path.is_file(),
+        "old stage file referenced by on-disk journal was deleted despite persist_journal() failure!"
+    );
+
+    // Unblock `pending_manifest.tmp` and flush journal -> old deferred stage file is now cleaned up!
+    std::fs::remove_dir(&blocker_dir).unwrap();
+    ov.flush_journal_if_dirty();
+    assert!(
+        !old_stage_path.exists(),
+        "deferred superseded stage file should be cleaned up once journal persists successfully"
+    );
+
+    // Complete Phase 2 + Phase 3 + second sync -> zero orphan stage files remain
+    let completed = prepared.execute();
+    ov.finish_sync(completed).unwrap();
+    ov.sync_to_disc().unwrap();
+
+    let stage_left: Vec<String> = std::fs::read_dir(&sd)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("stage_") && n.ends_with(".bin"))
+        .collect();
+    assert!(stage_left.is_empty(), "orphan stage files left: {stage_left:?}");
+
+    let mut cold = UdfVolume::open(ov.into_volume().into_device()).unwrap();
+    assert_eq!(cold.read_file("/doc.bin").unwrap(), b"v2-after-fork");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lock_free_export_skips_dangling_symlinks_and_missing_sources_without_aborting() {
+    use macudf_vfs::execute_staging_export;
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!(
+        "macudf-v042-export-resilient-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let s1 = src_dir.join("stage_1.bin");
+    let s2 = src_dir.join("stage_2.bin");
+    let s_missing = src_dir.join("stage_gone.bin");
+    std::fs::write(&s1, b"first file payload").unwrap();
+    std::fs::write(&s2, b"second file payload").unwrap();
+
+    // Plant a dangling symlink at `dst/hello.txt` (exists() == false, lstat == Ok!)
+    let dangling = dst_dir.join("hello.txt");
+    symlink("/nonexistent/macudf/target", &dangling).unwrap();
+    assert!(!dangling.exists());
+    assert!(std::fs::symlink_metadata(&dangling).is_ok());
+
+    let plan = vec![
+        (s1, vec!["hello.txt".to_string()]),
+        (s_missing, vec!["vanished.txt".to_string()]),
+        (s2, vec!["nested".to_string(), "ok.txt".to_string()]),
+    ];
+
+    let report = execute_staging_export(&plan, &dst_dir).unwrap();
+    assert_eq!(report.exported, 2);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.errors.len(), 1);
+
+    // Dangling symlink must remain untouched; exported file lands at `hello_2.txt`!
+    assert!(std::fs::symlink_metadata(&dangling)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read(dst_dir.join("hello_2.txt")).unwrap(),
+        b"first file payload"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("nested/ok.txt")).unwrap(),
+        b"second file payload"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn discard_recovered_staging_preserves_committed_inode_numbers() {
+    let root = std::env::temp_dir().join(format!(
+        "macudf-v042-discard-ino-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 20_000);
+    let mut vol = UdfVolume::format_blank(dev, "KEEP_INOS").unwrap();
+    vol.mkdir("/docs").unwrap();
+    vol.write_file("/docs/report.txt", b"committed report".to_vec())
+        .unwrap();
+    vol.write_file("/readme.txt", b"committed readme".to_vec())
+        .unwrap();
+
+    // Session 1: stage a new file and crash
+    let dev = {
+        let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+        let tmp = ov.create(ROOT_INO, "uncommitted.txt").unwrap();
+        ov.write(tmp.ino, 0, b"staged only").unwrap();
+        ov.into_volume().into_device()
+    };
+
+    // Session 2: record exact inodes of all committed nodes before discarding recovery
+    let mut ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
+    assert_eq!(ov2.recovered_pending_count(), 1);
+    let docs_ino = ov2.lookup(ROOT_INO, "docs").unwrap().ino;
+    let report_ino = ov2.lookup(docs_ino, "report.txt").unwrap().ino;
+    let readme_ino = ov2.lookup(ROOT_INO, "readme.txt").unwrap().ino;
+    assert!(ov2.lookup(ROOT_INO, "uncommitted.txt").is_ok());
+
+    // Discard recovered pending changes
+    ov2.discard_pending_and_preserved().unwrap();
+    assert_eq!(ov2.recovered_pending_count(), 0);
+    assert!(ov2.lookup(ROOT_INO, "uncommitted.txt").is_err());
+
+    // Committed files and directories MUST retain their exact original inode numbers!
+    assert_eq!(ov2.lookup(ROOT_INO, "docs").unwrap().ino, docs_ino);
+    assert_eq!(ov2.lookup(docs_ino, "report.txt").unwrap().ino, report_ino);
+    assert_eq!(ov2.lookup(ROOT_INO, "readme.txt").unwrap().ino, readme_ino);
+    assert_eq!(ov2.read(report_ino, 0, 100).unwrap(), b"committed report");
+    assert_eq!(ov2.read(readme_ino, 0, 100).unwrap(), b"committed readme");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

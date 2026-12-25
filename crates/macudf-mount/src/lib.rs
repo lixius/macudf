@@ -68,35 +68,47 @@ pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
     }
 }
 
-/// Inspect the kernel mount table via `/sbin/mount` (non-blocking; does not touch vnodes)
-/// to verify `mountpoint` is actually mounted as an NFS or macFUSE filesystem before escalating
-/// to force unmount.
-fn is_active_macudf_mountpoint(mountpoint: &Path) -> bool {
-    let Ok(out) = Command::new("/sbin/mount").output() else {
-        return true; // fail-open to existing unmount path if /sbin/mount cannot run
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mp_str = mountpoint.to_string_lossy();
-    let needle = format!(" on {mp_str} (");
+fn normalize_mount_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Pure helper that checks whether `mountpoint` appears in `/sbin/mount` output regardless of
+/// filesystem type string (NFSv3, macFUSE, FSKit, lifs, userfs, etc.). Any mount entry at this
+/// exact dedicated mountpoint means the mount is still active and must NOT be skipped!
+pub(crate) fn mount_table_contains_mountpoint(mount_output: &str, mountpoint: &Path) -> bool {
+    let mp_norm = normalize_mount_path(mountpoint);
+    let needle = format!(" on {mp_norm} (");
     let canonical_needle = mountpoint
         .parent()
         .and_then(|p| fs::canonicalize(p).ok())
         .and_then(|cp| mountpoint.file_name().map(|f| cp.join(f)))
-        .map(|p| format!(" on {} (", p.to_string_lossy()));
-    for line in text.lines() {
+        .map(|p| format!(" on {} (", normalize_mount_path(&p)));
+    for line in mount_output.lines() {
         let matched = line.contains(&needle)
             || canonical_needle
                 .as_ref()
                 .is_some_and(|cn| line.contains(cn.as_str()));
         if matched {
-            let lower = line.to_lowercase();
-            return lower.contains("(nfs")
-                || lower.contains("macfuse")
-                || lower.contains("fuse")
-                || lower.contains("fskit");
+            return true;
         }
     }
     false
+}
+
+/// Inspect the kernel mount table via `/sbin/mount` (non-blocking; does not touch vnodes)
+/// to verify whether `mountpoint` is still mounted before escalating to force unmount.
+fn is_mountpoint_present(mountpoint: &Path) -> bool {
+    let Ok(out) = Command::new("/sbin/mount").output() else {
+        return true; // fail-open to existing unmount path if /sbin/mount cannot run
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    mount_table_contains_mountpoint(&text, mountpoint)
 }
 
 /// Bounded-time unmount helper that NEVER touches a timed-out vnode with `stat()`/`rmdir()`,
@@ -113,8 +125,8 @@ pub(crate) fn bounded_unmount(mountpoint: &Path) -> bool {
         CmdOutcome::Failed => {}
     }
 
-    // Verify the path is still an active NFS/FUSE mountpoint before escalating to force unmount!
-    if !is_active_macudf_mountpoint(mountpoint) {
+    // Verify the path is still mounted before escalating to force unmount!
+    if !is_mountpoint_present(mountpoint) {
         let _ = fs::remove_dir(mountpoint);
         return true;
     }
@@ -286,5 +298,48 @@ impl<D: OpticalDevice + Send + 'static> MountedVolume<D> {
             InnerMount::Fuse3(h) => h.unmount(),
             InnerMount::Nfs3(h) => h.unmount(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mount_table_contains_mountpoint;
+    use std::path::Path;
+
+    #[test]
+    fn mount_table_matches_any_fstype_and_rejects_prefix_collision() {
+        let sample = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
+127.0.0.1:/ on /Users/test/MacUDF/Discs/MY_DISC (nfs, nodev, nosuid)\n\
+macfuse://uuid on /Users/test/MacUDF/Discs/FSKIT_DISC (lifs, local, synchronous)\n\
+macudf://1 on /Users/test/MacUDF/Discs/CUSTOM_TYPE (userfs, nodev)\n\
+127.0.0.1:/ on /Users/test/MacUDF/Discs/MY_DISC_2 (nfs, nodev)\n";
+
+        assert!(mount_table_contains_mountpoint(
+            sample,
+            Path::new("/Users/test/MacUDF/Discs/MY_DISC")
+        ));
+        assert!(mount_table_contains_mountpoint(
+            sample,
+            Path::new("/Users/test/MacUDF/Discs/MY_DISC/")
+        ));
+        // Must still return true for unknown FSKit / lifs / userfs fstype names!
+        assert!(mount_table_contains_mountpoint(
+            sample,
+            Path::new("/Users/test/MacUDF/Discs/FSKIT_DISC")
+        ));
+        assert!(mount_table_contains_mountpoint(
+            sample,
+            Path::new("/Users/test/MacUDF/Discs/CUSTOM_TYPE")
+        ));
+        // Must NOT false-match a prefix of another mountpoint
+        assert!(!mount_table_contains_mountpoint(
+            sample,
+            Path::new("/Users/test/MacUDF/Discs/MY")
+        ));
+        assert!(!mount_table_contains_mountpoint(
+            sample,
+            Path::new("/Users/test/MacUDF/Discs/UNMOUNTED")
+        ));
     }
 }

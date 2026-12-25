@@ -335,6 +335,16 @@ final class MacUDFController: ObservableObject {
     }
 
     func syncNow(confirmRecovery: Bool = false) {
+        if confirmRecovery, let active = status?.active, active.awaitingRecoveryConfirm == true {
+            let recCount = active.recoveredPendingCount ?? active.dirtyCount
+            let confirmed = confirmAction(
+                title: "确认将恢复的待刻录变更写入光盘？",
+                message: "将把上次中断会话恢复的 \(recCount) 项变更（当前待刻录共 \(active.dirtyCount) 项）永久刻录到一次写入光盘，写入后无法撤销。如尚未核对内容，建议先点「导出备份…」。",
+                confirmButton: "确认并开始刻录",
+                destructive: false
+            )
+            guard confirmed else { return }
+        }
         runAction("正在刻录同步到光盘...") { sock in
             let data = try UnixSocketRPC.send(
                 socketPath: sock,
@@ -454,8 +464,14 @@ final class MacUDFController: ObservableObject {
             await MainActor.run {
                 if resp.ok {
                     let count = resp.exportedCount ?? 0
-                    self.errorBanner = nil
-                    self.infoBanner = "已导出 \(count) 个未刻录文件至「\(destURL.lastPathComponent)」。"
+                    let failed = resp.failedCount ?? 0
+                    if failed > 0 {
+                        self.errorBanner = resp.warning ?? "已导出 \(count) 个未刻录文件，但有 \(failed) 个文件跳过或失败。"
+                        self.infoBanner = nil
+                    } else {
+                        self.errorBanner = nil
+                        self.infoBanner = "已导出 \(count) 个未刻录文件至「\(destURL.lastPathComponent)」。"
+                    }
                     self.revealMountInFinder(path: destPath)
                 } else {
                     self.errorBanner = resp.error ?? "导出暂存文件失败"
@@ -465,14 +481,19 @@ final class MacUDFController: ObservableObject {
         }
     }
 
-    private func confirmDestructiveAction(title: String, message: String, confirmButton: String) -> Bool {
+    private func confirmAction(
+        title: String,
+        message: String,
+        confirmButton: String,
+        destructive: Bool = true
+    ) -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = message
         let confirm = alert.addButton(withTitle: confirmButton)
-        if #available(macOS 11.0, *) {
+        if destructive, #available(macOS 11.0, *) {
             confirm.hasDestructiveAction = true
         }
         alert.addButton(withTitle: "取消")
@@ -482,16 +503,18 @@ final class MacUDFController: ObservableObject {
     func discardRecoveredStaging(scope: String = "recovered") {
         let confirmed: Bool
         if scope == "preserved" {
-            confirmed = confirmDestructiveAction(
+            confirmed = confirmAction(
                 title: "确认永久删除保留的历史暂存文件？",
                 message: "删除后无法恢复这些未刻录文件。仅清理上次中断遗留的历史归档，不会影响本次会话新写入的文件。建议先点「导出未刻录文件…」。",
-                confirmButton: "确认删除历史暂存"
+                confirmButton: "确认删除历史暂存",
+                destructive: true
             )
         } else {
-            confirmed = confirmDestructiveAction(
+            confirmed = confirmAction(
                 title: "确认放弃从上次中断会话恢复的变更？",
                 message: "将丢弃这些未刻录的恢复变更并恢复为光盘当前已刻录内容（若本次会话已写入新文件则会被保护阻止）。建议先点「导出备份…」。",
-                confirmButton: "确认放弃恢复"
+                confirmButton: "确认放弃恢复",
+                destructive: true
             )
         }
         guard confirmed else { return }
@@ -518,10 +541,11 @@ final class MacUDFController: ObservableObject {
     }
 
     func repairVatAndUnlock() {
-        let confirmed = confirmDestructiveAction(
+        let confirmed = confirmAction(
             title: "确认在光盘 NWA 处补写修复 VAT？",
             message: "此操作会在一次写入光盘当前 NWA 处追加写入一个新的 VAT 扇区以恢复可写状态，写入不可撤销。如有需要请先导出未刻录文件。",
-            confirmButton: "确认补写 VAT"
+            confirmButton: "确认补写 VAT",
+            destructive: true
         )
         guard confirmed else { return }
 
@@ -700,7 +724,13 @@ final class MacUDFController: ObservableObject {
         pollTimer?.invalidate()
         pollTimer = nil
         let sock = socketPath
-        _ = try? UnixSocketRPC.send(socketPath: sock, command: ["cmd": "shutdown"], timeoutSecs: 25)
+        // System-triggered app termination (logout/reboot/Cmd+Q) must pass `force: true` so the
+        // daemon never refuses and becomes orphaned; daemon still skips burning half-copied files!
+        _ = try? UnixSocketRPC.send(
+            socketPath: sock,
+            command: ["cmd": "shutdown", "force": true],
+            timeoutSecs: 25
+        )
     }
 
     func shutdownAndQuit() {

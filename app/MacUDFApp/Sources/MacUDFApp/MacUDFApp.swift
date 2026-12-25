@@ -875,6 +875,13 @@ struct MountedDiscSection: View {
             }
 
             // Eject Controls
+            if active.awaitingRecoveryConfirm == true {
+                Text("存在待确认的恢复变更：带同步的弹出将先被拦截，请先在上方确认刻录/导出/放弃，或点击下方「跳过同步强制卸载」（暂存保留）。")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 8) {
                 Button {
                     controller.unmount(closeSession: false, eject: true)
@@ -905,7 +912,9 @@ struct MountedDiscSection: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 Spacer()
-                if controller.errorBanner != nil && active.driveDisconnected != true {
+                if (controller.errorBanner != nil || active.awaitingRecoveryConfirm == true)
+                    && active.driveDisconnected != true
+                {
                     Button("跳过同步强制卸载") {
                         controller.unmount(closeSession: false, eject: false, syncFirst: false)
                     }
