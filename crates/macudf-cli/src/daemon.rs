@@ -1964,12 +1964,10 @@ fn handle_command(
             let unmount_warn = act.mounted.unmount().err().map(|e| e.to_string());
 
             let mut err_out = None;
-            let fsg_opt = if sync_first {
-                fs_arc.lock().ok().map(|g| (g, false))
-            } else {
-                Some(lock_fs_recover_poisoned(&fs_arc))
-            };
-            if let Some((mut fsg, poisoned)) = fsg_opt {
+            {
+                // Always recover via `lock_fs_recover_poisoned` (even when `sync_first == true`)
+                // so a panic during sync never leaves the physical tray locked!
+                let (mut fsg, poisoned) = lock_fs_recover_poisoned(&fs_arc);
                 fsg.set_prevent_medium_removal(false);
                 // Do NOT physically eject or close session if the VFS mountpoint failed to detach,
                 // and NEVER issue close_session/finalize on a poisoned volume!

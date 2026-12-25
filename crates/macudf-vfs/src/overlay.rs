@@ -487,7 +487,10 @@ fn staging_dir_has_unconsumed_files(dir: &Path) -> bool {
     false
 }
 
-fn count_staged_files_in_manifests(staging_dir: &Path) -> usize {
+fn count_staged_files_in_manifests(
+    staging_dir: &Path,
+    exclude_live: &HashSet<String>,
+) -> usize {
     let Ok(rd) = fs::read_dir(staging_dir) else {
         return 0;
     };
@@ -505,6 +508,7 @@ fn count_staged_files_in_manifests(staging_dir: &Path) -> usize {
                         if !f.is_empty()
                             && !f.contains('/')
                             && !f.contains('\\')
+                            && !exclude_live.contains(&f)
                             && staging_dir.join(&f).is_file()
                         {
                             staged_set.insert(f);
@@ -512,7 +516,11 @@ fn count_staged_files_in_manifests(staging_dir: &Path) -> usize {
                     }
                 }
             }
-        } else if name.starts_with("stage_") && name.ends_with(".bin") && entry.path().is_file() {
+        } else if name.starts_with("stage_")
+            && name.ends_with(".bin")
+            && !exclude_live.contains(&name)
+            && entry.path().is_file()
+        {
             staged_set.insert(name);
         }
     }
@@ -744,18 +752,20 @@ impl<D: OpticalDevice> OverlayFs<D> {
         fs_obj.advance_stage_seq_past_existing();
 
         if persistent_staging {
+            let no_exclude = HashSet::new();
             if read_only {
                 if staging_dir_has_unconsumed_files(&fs_obj.staging_dir) {
                     fs_obj.preserve_staging_on_drop = true;
                     fs_obj.preserved_staging_count =
-                        count_staged_files_in_manifests(&fs_obj.staging_dir);
+                        count_staged_files_in_manifests(&fs_obj.staging_dir, &no_exclude);
                 }
             } else {
                 fs_obj.recover_from_journal();
                 if fs_obj.journal_mismatch || has_archived_manifests(&fs_obj.staging_dir) {
+                    let live_fnames = fs_obj.live_staged_filenames();
                     fs_obj.preserve_staging_on_drop = true;
                     fs_obj.preserved_staging_count =
-                        count_staged_files_in_manifests(&fs_obj.staging_dir);
+                        count_staged_files_in_manifests(&fs_obj.staging_dir, &live_fnames);
                 }
             }
         }
@@ -997,12 +1007,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         Ok(report.exported)
     }
 
-    /// Discard ONLY preserved/archived old staging files (mismatched or read-only manifests and
-    /// unreferenced `stage_*.bin` files) WITHOUT touching any live mutations made in this session!
-    pub fn discard_preserved_archives(&mut self) -> Result<usize> {
-        if self.sync_in_flight || self.draining {
-            return Err(VfsError::Busy);
-        }
+    fn live_staged_filenames(&self) -> HashSet<String> {
         let mut live_stage_fnames: HashSet<String> = HashSet::new();
         for n in self.nodes.values() {
             if let Some(FileBacking::StagedFile(sp)) = n.backing.as_ref() {
@@ -1011,6 +1016,16 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 }
             }
         }
+        live_stage_fnames
+    }
+
+    /// Discard ONLY preserved/archived old staging files (mismatched or read-only manifests and
+    /// unreferenced `stage_*.bin` files) WITHOUT touching any live mutations made in this session!
+    pub fn discard_preserved_archives(&mut self) -> Result<usize> {
+        if self.sync_in_flight || self.draining {
+            return Err(VfsError::Busy);
+        }
+        let live_stage_fnames = self.live_staged_filenames();
         let mut removed = 0usize;
         if let Ok(rd) = fs::read_dir(&self.staging_dir) {
             for entry in rd.flatten() {
@@ -1594,7 +1609,9 @@ impl<D: OpticalDevice> OverlayFs<D> {
         let _ = fs::rename(&journal_path, &backup);
         self.journal_mismatch = true;
         self.preserve_staging_on_drop = true;
-        self.preserved_staging_count = count_staged_files_in_manifests(&self.staging_dir);
+        let live_fnames = self.live_staged_filenames();
+        self.preserved_staging_count =
+            count_staged_files_in_manifests(&self.staging_dir, &live_fnames);
         eprintln!(
             "[macudf-vfs] WARNING: staging journal skipped ({reason}); original preserved at {}",
             backup.display()
@@ -3107,7 +3124,9 @@ impl<D: OpticalDevice> OverlayFs<D> {
             if self.persistent_staging {
                 let _ = self.persist_journal();
             }
-            self.preserved_staging_count = count_staged_files_in_manifests(&self.staging_dir);
+            let no_exclude = HashSet::new();
+            self.preserved_staging_count =
+                count_staged_files_in_manifests(&self.staging_dir, &no_exclude);
             return Err(completed.result.unwrap_err());
         }
 

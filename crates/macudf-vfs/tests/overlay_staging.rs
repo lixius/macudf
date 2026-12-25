@@ -1551,12 +1551,18 @@ fn poisoned_overlay_drop_never_overwrites_main_manifest_and_writes_separate_dump
     );
 
     // 3. Reopening the disc recovers `clean.txt` cleanly from the untouched main manifest
-    //    AND surfaces the poisoned dump as preserved staging archives that can be exported/discarded!
+    //    AND surfaces ONLY the unreferenced poisoned-dump file (`half_mutated.tmp`) as
+    //    `preserved_staging_count == 1` (never double-counting the live recovered `clean.txt`)!
     let mut ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
     let clean = ov2.lookup(ROOT_INO, "clean.txt").unwrap();
     assert_eq!(ov2.read(clean.ino, 0, 100).unwrap(), b"known good payload");
     assert!(ov2.lookup(ROOT_INO, "half_mutated.tmp").is_err());
-    assert!(ov2.preserved_staging_count() >= 1);
+    assert_eq!(ov2.recovered_pending_count(), 1);
+    assert_eq!(
+        ov2.preserved_staging_count(),
+        1,
+        "preserved_staging_count must exclude live recovered stage files"
+    );
 
     // 4. Scoped `discard_preserved_archives` cleans up the poisoned dump without harming `clean.txt`
     ov2.discard_preserved_archives().unwrap();

@@ -792,6 +792,8 @@ final class MacUDFController: ObservableObject {
             case .stillBurning:
                 // Keep waiting-to-quit state and poll status every 2s so progress stays visible
                 // until the daemon finishes burning and exits cleanly, then exit the app too!
+                // If the daemon stays alive but unresponsive for ~60s (30 consecutive polls),
+                // offer the user a manual escape hatch to force-quit or keep waiting.
                 self.didSendShutdown = true
                 self.isBusy = true
                 self.busyLabel = "后台刻录收尾中，完成后将自动退出..."
@@ -817,11 +819,34 @@ final class MacUDFController: ObservableObject {
                     if let st {
                         consecutiveFailures = 0
                         self.status = st
-                    } else if proc == nil {
-                        consecutiveFailures += 1
-                        if consecutiveFailures >= 3 {
-                            NSApplication.shared.terminate(nil)
+                        if st.shuttingDown != true && st.active?.isSyncing != true {
+                            self.didSendShutdown = false
+                            self.isBusy = false
+                            self.busyLabel = ""
+                            self.infoBanner = nil
+                            self.startPolling()
                             return
+                        }
+                    } else {
+                        consecutiveFailures += 1
+                        if proc == nil {
+                            if consecutiveFailures >= 3 {
+                                NSApplication.shared.terminate(nil)
+                                return
+                            }
+                        } else if consecutiveFailures >= 30 {
+                            let forceQuit = self.confirmAction(
+                                title: "后台守护进程长时间无响应",
+                                message: "后台进程已连续超过 60 秒无法响应状态查询，可能正在超长刻录或已卡死。如光驱指示灯已停止闪烁，可选择强制退出；如仍在刻录请点「取消」继续等待。",
+                                confirmButton: "强制退出",
+                                destructive: true
+                            )
+                            if forceQuit {
+                                proc?.terminate()
+                                NSApplication.shared.terminate(nil)
+                                return
+                            }
+                            consecutiveFailures = 0
                         }
                     }
                 }
