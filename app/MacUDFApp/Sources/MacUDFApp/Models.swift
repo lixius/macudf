@@ -137,11 +137,13 @@ struct ExportStagingResponse: Codable, Sendable {
     let error: String?
     let warning: String?
     let exportedCount: Int?
+    let skippedCount: Int?
     let failedCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case ok, error, warning
         case exportedCount = "exported_count"
+        case skippedCount = "skipped_count"
         case failedCount = "failed_count"
     }
 }

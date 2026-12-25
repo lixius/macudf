@@ -1000,9 +1000,26 @@ fn should_skip_shutdown_burn(
     poisoned || ((is_signal || force) && actively_writing) || awaiting_confirm
 }
 
+/// Lock `OverlayFs`, recovering from a poisoned mutex and immediately marking the overlay
+/// poisoned (`mark_poisoned()`) so neither `set_draining(true)` nor `Drop` can ever overwrite
+/// `pending_manifest.tsv` with potentially half-mutated post-panic memory state.
+fn lock_fs_recover_poisoned<D: macudf_mmc::OpticalDevice>(
+    fs_arc: &Arc<Mutex<OverlayFs<D>>>,
+) -> (std::sync::MutexGuard<'_, OverlayFs<D>>, bool) {
+    match fs_arc.lock() {
+        Ok(g) => (g, false),
+        Err(e) => {
+            let mut g = e.into_inner();
+            g.mark_poisoned();
+            (g, true)
+        }
+    }
+}
+
 /// Step 1 of `unmount`: atomically validate recovery-confirm barrier + active writes and enter
 /// draining state under ONE `OverlayFs` lock. When `sync_first == false` (forced unmount escape
-/// hatch), recovers from a poisoned mutex via `into_inner()` so forced unmount is never blocked!
+/// hatch), recovers from a poisoned mutex via `lock_fs_recover_poisoned` so forced unmount is
+/// never blocked AND the last known-good journal is never overwritten on `Drop`!
 fn prepare_unmount_drain<D: macudf_mmc::OpticalDevice>(
     fs_arc: &Arc<Mutex<OverlayFs<D>>>,
     sync_first: bool,
@@ -1015,7 +1032,7 @@ fn prepare_unmount_drain<D: macudf_mmc::OpticalDevice>(
             }
         }
     } else {
-        fs_arc.lock().unwrap_or_else(|e| e.into_inner())
+        lock_fs_recover_poisoned(fs_arc).0
     };
     if sync_first && fsg.is_awaiting_recovery_confirm() {
         return Err(
@@ -1070,7 +1087,10 @@ fn graceful_shutdown_active(
                             }
                         }
                         Err(std::sync::TryLockError::WouldBlock) => Err("would_block"),
-                        Err(std::sync::TryLockError::Poisoned(_)) => Ok(()),
+                        Err(std::sync::TryLockError::Poisoned(e)) => {
+                            e.into_inner().mark_poisoned();
+                            Ok(())
+                        }
                     };
                     match check {
                         Ok(()) => {}
@@ -1122,21 +1142,20 @@ fn graceful_shutdown_active(
             true,
         );
         let fs_arc = Arc::clone(act.mounted.fs());
-        let (actively_writing, awaiting_confirm, poisoned) = match fs_arc.lock() {
-            Ok(mut fsg) => {
+        let (actively_writing, awaiting_confirm, poisoned) = {
+            let (mut fsg, poisoned) = lock_fs_recover_poisoned(&fs_arc);
+            if poisoned {
+                if !fsg.is_draining() {
+                    fsg.set_draining(true);
+                }
+                (true, false, true)
+            } else {
                 let writing = fsg.is_actively_writing(Duration::from_secs(2));
                 let awaiting = fsg.is_awaiting_recovery_confirm();
                 if !fsg.is_draining() {
                     fsg.set_draining(true);
                 }
                 (writing, awaiting, false)
-            }
-            Err(e) => {
-                let mut fsg = e.into_inner();
-                if !fsg.is_draining() {
-                    fsg.set_draining(true);
-                }
-                (true, false, true)
             }
         };
 
@@ -1150,9 +1169,8 @@ fn graceful_shutdown_active(
             actively_writing,
             awaiting_confirm,
         ) {
-            let staging = fs_arc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            let staging = lock_fs_recover_poisoned(&fs_arc)
+                .0
                 .staging_dir()
                 .display()
                 .to_string();
@@ -1183,7 +1201,7 @@ fn graceful_shutdown_active(
         }
         progress.set_phase("正在卸载挂载点并安全退出...");
         {
-            let mut fsg = fs_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut fsg, _) = lock_fs_recover_poisoned(&fs_arc);
             fsg.set_prevent_medium_removal(false);
         }
         if let Err(e) = act.mounted.unmount() {
@@ -1193,8 +1211,15 @@ fn graceful_shutdown_active(
         progress.clear();
     }
 
-    // Shutdown burn & unmount are now completely done — allow the IPC accept loop to exit.
-    listener_stop.store(true, Ordering::SeqCst);
+    // Only stop the IPC accept loop once ALL shutdown burns & hardware ops have finished,
+    // even when a signal and an interactive shutdown race concurrently!
+    {
+        let mut guard = lock_state(state_arc);
+        while guard.hardware_ops > 0 || guard.mount_in_progress || guard.active.is_some() {
+            guard = sync_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        listener_stop.store(true, Ordering::SeqCst);
+    }
     Ok(())
 }
 
@@ -1697,33 +1722,42 @@ fn handle_command(
                         guard.last_error = Some(msg.clone());
                         guard.log(msg.clone());
                         format!(
-                            "{{\"ok\":false,\"exported_count\":0,\"failed_count\":{},\"error\":{}}}",
+                            "{{\"ok\":false,\"exported_count\":0,\"skipped_count\":{},\"failed_count\":{},\"error\":{}}}",
+                            report.skipped,
                             report.failed,
                             json_escape(&msg)
                         )
                     } else if report.failed > 0 {
                         let detail = report.errors.join("; ");
                         let warn = format!(
-                            "已导出 {} 个未刻录文件，但有 {} 个文件跳过/失败（{detail}）",
+                            "已导出 {} 个未刻录文件，但有 {} 个文件导出失败（{detail}）",
                             report.exported, report.failed
                         );
                         guard.last_error = Some(warn.clone());
                         guard.log(warn.clone());
                         format!(
-                            "{{\"ok\":true,\"exported_count\":{},\"failed_count\":{},\"warning\":{}}}",
+                            "{{\"ok\":true,\"exported_count\":{},\"skipped_count\":{},\"failed_count\":{},\"warning\":{}}}",
                             report.exported,
+                            report.skipped,
                             report.failed,
                             json_escape(&warn)
                         )
                     } else {
                         guard.last_error = None;
-                        guard.log(format!(
-                            "已导出 {} 个未刻录暂存文件至 {dest_dir}",
-                            report.exported
-                        ));
+                        if report.skipped > 0 {
+                            guard.log(format!(
+                                "已导出 {} 个未刻录暂存文件至 {dest_dir}（另有 {} 个文件已随同步刻录并跳过）",
+                                report.exported, report.skipped
+                            ));
+                        } else {
+                            guard.log(format!(
+                                "已导出 {} 个未刻录暂存文件至 {dest_dir}",
+                                report.exported
+                            ));
+                        }
                         format!(
-                            "{{\"ok\":true,\"exported_count\":{},\"failed_count\":0}}",
-                            report.exported
+                            "{{\"ok\":true,\"exported_count\":{},\"skipped_count\":{},\"failed_count\":0}}",
+                            report.exported, report.skipped
                         )
                     }
                 }
@@ -1931,20 +1965,23 @@ fn handle_command(
 
             let mut err_out = None;
             let fsg_opt = if sync_first {
-                fs_arc.lock().ok()
+                fs_arc.lock().ok().map(|g| (g, false))
             } else {
-                Some(fs_arc.lock().unwrap_or_else(|e| e.into_inner()))
+                Some(lock_fs_recover_poisoned(&fs_arc))
             };
-            if let Some(mut fsg) = fsg_opt {
+            if let Some((mut fsg, poisoned)) = fsg_opt {
                 fsg.set_prevent_medium_removal(false);
-                // Do NOT physically eject or close session if the VFS mountpoint failed to detach!
-                if unmount_warn.is_none() && (close_session || finalize || eject) {
-                    progress.set_phase(if close_session {
+                // Do NOT physically eject or close session if the VFS mountpoint failed to detach,
+                // and NEVER issue close_session/finalize on a poisoned volume!
+                let allow_close = !poisoned && close_session;
+                let allow_finalize = !poisoned && finalize;
+                if unmount_warn.is_none() && (allow_close || allow_finalize || eject) {
+                    progress.set_phase(if allow_close {
                         "正在关闭会话并弹出光盘..."
                     } else {
                         "正在弹出光盘..."
                     });
-                    if let Err(e) = fsg.finish_eject(close_session, finalize, eject) {
+                    if let Err(e) = fsg.finish_eject(allow_close, allow_finalize, eject) {
                         err_out = Some(e.to_string());
                     }
                 }
@@ -2733,9 +2770,13 @@ mod tests {
         let err = prepare_unmount_drain(&fs_arc, true).unwrap_err();
         assert!(err.contains("强制卸载"), "unexpected message: {err}");
 
-        // 4. Forced unmount (sync_first=false) MUST succeed even when poisoned!
+        // 4. Forced unmount (sync_first=false) MUST succeed even when poisoned, AND mark
+        //    the overlay poisoned so `Drop` will never overwrite `pending_manifest.tsv`!
         prepare_unmount_drain(&fs_arc, false).expect("force unmount must bypass poisoned lock");
-        assert!(fs_arc.lock().unwrap_or_else(|e| e.into_inner()).is_draining());
+        let recovered = fs_arc.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(recovered.is_draining());
+        assert!(recovered.is_poisoned());
+        drop(recovered);
 
         let _ = std::fs::remove_dir_all(&root);
     }

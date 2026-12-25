@@ -299,14 +299,16 @@ fn random_session_tag() -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StagingExportReport {
     pub exported: usize,
+    /// Files skipped because the staging source disappeared concurrently (e.g. already burned & cleaned up).
+    pub skipped: usize,
     pub failed: usize,
     pub errors: Vec<String>,
 }
 
 /// Execute a previously snapshotted staging export plan WITHOUT holding `Mutex<OverlayFs>`.
 /// Uses `create_new(true)` + `symlink_metadata` so existing files or dangling symlinks in
-/// `dest_dir` are never clobbered, and continues exporting remaining files if one file fails
-/// (e.g. concurrently removed by a sync or individual I/O failure).
+/// `dest_dir` are never clobbered, treats concurrently-removed `NotFound` sources as skipped
+/// (already burned), and continues exporting remaining files if one file fails.
 pub fn execute_staging_export(
     plan: &[(PathBuf, Vec<String>)],
     dest_dir: &Path,
@@ -319,6 +321,10 @@ pub fn execute_staging_export(
         }
         let mut src_file = match File::open(src) {
             Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                report.skipped += 1;
+                continue;
+            }
             Err(e) => {
                 report.failed += 1;
                 if report.errors.len() < 8 {
@@ -513,6 +519,23 @@ fn count_staged_files_in_manifests(staging_dir: &Path) -> usize {
     staged_set.len()
 }
 
+fn has_archived_manifests(staging_dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(staging_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if (name.starts_with("pending_manifest.mismatch.")
+                || name.starts_with("pending_manifest.poisoned."))
+                && name.ends_with(".tsv")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn make_unique_export_path(dest_dir: &Path, rel_parts: &[String], start_offset: usize) -> PathBuf {
     let mut dir = dest_dir.to_path_buf();
     for part in &rel_parts[..rel_parts.len().saturating_sub(1)] {
@@ -554,6 +577,8 @@ pub struct OverlayFs<D: OpticalDevice> {
     vol_info: VolumeInfo,
     volume_fingerprint: String,
     read_only: bool,
+    poisoned: bool,
+    poisoned_dump_written: bool,
     draining: bool,
     drain_write_rejected: bool,
     open_write_handles: u32,
@@ -585,6 +610,16 @@ pub struct OverlayFs<D: OpticalDevice> {
 
 impl<D: OpticalDevice> Drop for OverlayFs<D> {
     fn drop(&mut self) {
+        if self.poisoned {
+            if self.persistent_staging && self.pending_summary().is_dirty() {
+                let _ = self.write_poisoned_journal_dump();
+            }
+            eprintln!(
+                "[macudf-vfs] WARNING: preserving staging directory after poisoned lock without overwriting {JOURNAL_FILENAME} at {}",
+                self.staging_dir.display()
+            );
+            return;
+        }
         if self.pending_summary().is_dirty() {
             let _ = self.persist_journal();
             eprintln!(
@@ -649,6 +684,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
             vol_info,
             volume_fingerprint,
             read_only,
+            poisoned: false,
+            poisoned_dump_written: false,
             draining: false,
             drain_write_rejected: false,
             open_write_handles: 0,
@@ -715,7 +752,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 }
             } else {
                 fs_obj.recover_from_journal();
-                if fs_obj.journal_mismatch {
+                if fs_obj.journal_mismatch || has_archived_manifests(&fs_obj.staging_dir) {
                     fs_obj.preserve_staging_on_drop = true;
                     fs_obj.preserved_staging_count =
                         count_staged_files_in_manifests(&fs_obj.staging_dir);
@@ -980,7 +1017,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 let Some(fname) = entry.file_name().to_str().map(|s| s.to_string()) else {
                     continue;
                 };
-                let is_archived_manifest = fname.starts_with("pending_manifest.mismatch.")
+                let is_archived_manifest = (fname.starts_with("pending_manifest.mismatch.")
+                    || fname.starts_with("pending_manifest.poisoned."))
                     && fname.ends_with(".tsv")
                     || (self.read_only && fname == JOURNAL_FILENAME);
                 let is_unreferenced_stage = fname.starts_with("stage_")
@@ -1082,6 +1120,20 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Mark this overlay as recovered from a poisoned mutex (after an earlier panic).
+    /// Once poisoned, neither `set_draining`, `flush_journal_if_dirty`, nor `Drop` will EVER
+    /// overwrite `pending_manifest.tsv` or delete `staging_dir`; instead a separate
+    /// `pending_manifest.poisoned.<ts>.tsv` dump is written so the last known-good manifest stays intact.
+    pub fn mark_poisoned(&mut self) {
+        self.poisoned = true;
+        self.read_only = true;
+        self.preserve_staging_on_drop = true;
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     pub fn set_draining(&mut self, draining: bool) {
@@ -1392,19 +1444,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
     }
 
-    /// Persist an atomic live-tree snapshot (`v2`) keyed by `origin_v_lbn` and bound to the
-    /// current disc fingerprint + VAT ICB LBA so recovery is exact across delete-recreate,
-    /// swap renames, and directory replacements without ever replaying stale operations onto
-    /// a disc whose VAT advanced externally.
-    fn persist_journal(&mut self) -> Result<()> {
-        let journal_path = self.staging_dir.join(JOURNAL_FILENAME);
-        if !self.pending_summary().is_dirty() {
-            let _ = fs::remove_file(&journal_path);
-            self.journal_dirty = false;
-            self.last_journal_flush = Some(Instant::now());
-            return Ok(());
-        }
-
+    fn serialize_journal_tsv(&self) -> String {
         let vat_str = self
             .vol_info
             .vat_icb_lba
@@ -1454,7 +1494,55 @@ impl<D: OpticalDevice> OverlayFs<D> {
                 staged_str
             ));
         }
+        lines
+    }
 
+    /// Write a best-effort post-panic snapshot into a separate `pending_manifest.poisoned.<ts>.tsv`
+    /// file WITHOUT touching or deleting the last known-good `pending_manifest.tsv` (at most once).
+    fn write_poisoned_journal_dump(&mut self) -> Result<()> {
+        if self.poisoned_dump_written {
+            return Ok(());
+        }
+        let lines = self.serialize_journal_tsv();
+        let ts = now_unix_secs();
+        for idx in 0..32u32 {
+            let fname = if idx == 0 {
+                format!("pending_manifest.poisoned.{ts}.tsv")
+            } else {
+                format!("pending_manifest.poisoned.{ts}_{idx}.tsv")
+            };
+            let path = self.staging_dir.join(fname);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    f.write_all(lines.as_bytes())?;
+                    self.poisoned_dump_written = true;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Persist an atomic live-tree snapshot (`v2`) keyed by `origin_v_lbn` and bound to the
+    /// current disc fingerprint + VAT ICB LBA so recovery is exact across delete-recreate,
+    /// swap renames, and directory replacements without ever replaying stale operations onto
+    /// a disc whose VAT advanced externally.
+    fn persist_journal(&mut self) -> Result<()> {
+        if self.poisoned {
+            self.journal_dirty = false;
+            return self.write_poisoned_journal_dump();
+        }
+        let journal_path = self.staging_dir.join(JOURNAL_FILENAME);
+        if !self.pending_summary().is_dirty() {
+            let _ = fs::remove_file(&journal_path);
+            self.journal_dirty = false;
+            self.last_journal_flush = Some(Instant::now());
+            return Ok(());
+        }
+
+        let lines = self.serialize_journal_tsv();
         let tmp_path = self.staging_dir.join("pending_manifest.tmp");
         fs::write(&tmp_path, lines.as_bytes())?;
         fs::rename(&tmp_path, &journal_path)?;

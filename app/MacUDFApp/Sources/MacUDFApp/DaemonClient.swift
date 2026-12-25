@@ -464,10 +464,14 @@ final class MacUDFController: ObservableObject {
             await MainActor.run {
                 if resp.ok {
                     let count = resp.exportedCount ?? 0
+                    let skipped = resp.skippedCount ?? 0
                     let failed = resp.failedCount ?? 0
                     if failed > 0 {
-                        self.errorBanner = resp.warning ?? "已导出 \(count) 个未刻录文件，但有 \(failed) 个文件跳过或失败。"
+                        self.errorBanner = resp.warning ?? "已导出 \(count) 个未刻录文件，但有 \(failed) 个文件导出失败。"
                         self.infoBanner = nil
+                    } else if skipped > 0 {
+                        self.errorBanner = nil
+                        self.infoBanner = "已导出 \(count) 个未刻录文件至「\(destURL.lastPathComponent)」（另有 \(skipped) 个文件已随同步刻录并跳过）。"
                     } else {
                         self.errorBanner = nil
                         self.infoBanner = "已导出 \(count) 个未刻录文件至「\(destURL.lastPathComponent)」。"
@@ -786,11 +790,41 @@ final class MacUDFController: ObservableObject {
                 self.errorBanner = msg
                 self.startPolling()
             case .stillBurning:
-                self.didSendShutdown = false
-                self.isBusy = false
-                self.busyLabel = ""
-                self.errorBanner = "后台光盘刻录仍在进行中，为防报废光盘已取消强制退出，请等待刻录完成后再试。"
-                self.startPolling()
+                // Keep waiting-to-quit state and poll status every 2s so progress stays visible
+                // until the daemon finishes burning and exits cleanly, then exit the app too!
+                self.didSendShutdown = true
+                self.isBusy = true
+                self.busyLabel = "后台刻录收尾中，完成后将自动退出..."
+                self.errorBanner = nil
+                self.infoBanner = "后台光盘刻录仍在进行中，为防报废光盘将继续等待刻录完成后自动安全退出。"
+                var consecutiveFailures = 0
+                while true {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    if let p = proc, !p.isRunning {
+                        NSApplication.shared.terminate(nil)
+                        return
+                    }
+                    let st: DaemonStatus? = await Task.detached {
+                        guard let data = try? UnixSocketRPC.send(
+                            socketPath: sock,
+                            command: ["cmd": "status"],
+                            timeoutSecs: 4
+                        ) else {
+                            return nil
+                        }
+                        return try? JSONDecoder().decode(DaemonStatus.self, from: data)
+                    }.value
+                    if let st {
+                        consecutiveFailures = 0
+                        self.status = st
+                    } else if proc == nil {
+                        consecutiveFailures += 1
+                        if consecutiveFailures >= 3 {
+                            NSApplication.shared.terminate(nil)
+                            return
+                        }
+                    }
+                }
             }
         }
     }

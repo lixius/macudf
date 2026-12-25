@@ -1435,8 +1435,10 @@ fn lock_free_export_skips_dangling_symlinks_and_missing_sources_without_aborting
 
     let report = execute_staging_export(&plan, &dst_dir).unwrap();
     assert_eq!(report.exported, 2);
-    assert_eq!(report.failed, 1);
-    assert_eq!(report.errors.len(), 1);
+    // Missing source file (concurrently synced & removed) is classified as `skipped`, NOT `failed`!
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.failed, 0);
+    assert!(report.errors.is_empty());
 
     // Dangling symlink must remain untouched; exported file lands at `hello_2.txt`!
     assert!(std::fs::symlink_metadata(&dangling)
@@ -1496,6 +1498,75 @@ fn discard_recovered_staging_preserves_committed_inode_numbers() {
     assert_eq!(ov2.lookup(ROOT_INO, "readme.txt").unwrap().ino, readme_ino);
     assert_eq!(ov2.read(report_ino, 0, 100).unwrap(), b"committed report");
     assert_eq!(ov2.read(readme_ino, 0, 100).unwrap(), b"committed readme");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn poisoned_overlay_drop_never_overwrites_main_manifest_and_writes_separate_dump() {
+    let root = std::env::temp_dir().join(format!(
+        "macudf-v042-poisoned-drop-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 20_000);
+    let vol = UdfVolume::format_blank(dev, "POISON_SAFE").unwrap();
+
+    let (dev, sd, original_manifest) = {
+        let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+        let sd = ov.staging_dir().to_path_buf();
+        let f = ov.create(ROOT_INO, "clean.txt").unwrap();
+        ov.write(f.ino, 0, b"known good payload").unwrap();
+        ov.flush_journal_if_dirty();
+        let original_manifest = std::fs::read(sd.join("pending_manifest.tsv")).unwrap();
+
+        // Simulate a half-mutated in-memory state right before a panic poisoned the mutex,
+        // followed by daemon recovery calling `mark_poisoned()`, `set_draining(true)`, and `Drop`!
+        let bad = ov.create(ROOT_INO, "half_mutated.tmp").unwrap();
+        ov.write(bad.ino, 0, b"partial").unwrap();
+        ov.mark_poisoned();
+        ov.set_draining(true);
+        let dev = ov.into_volume().into_device();
+        // `ov` drops right here while `poisoned == true`!
+        (dev, sd, original_manifest)
+    };
+
+    // 1. Main `pending_manifest.tsv` MUST remain byte-for-byte identical to the last known-good snapshot!
+    assert_eq!(
+        std::fs::read(sd.join("pending_manifest.tsv")).unwrap(),
+        original_manifest,
+        "poisoned Drop / set_draining MUST NOT overwrite main pending_manifest.tsv!"
+    );
+
+    // 2. A separate `pending_manifest.poisoned.*.tsv` dump MUST exist alongside it
+    let poisoned_dumps: Vec<String> = std::fs::read_dir(&sd)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("pending_manifest.poisoned.") && n.ends_with(".tsv"))
+        .collect();
+    assert!(
+        !poisoned_dumps.is_empty(),
+        "expected separate pending_manifest.poisoned.*.tsv dump in staging_dir"
+    );
+
+    // 3. Reopening the disc recovers `clean.txt` cleanly from the untouched main manifest
+    //    AND surfaces the poisoned dump as preserved staging archives that can be exported/discarded!
+    let mut ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
+    let clean = ov2.lookup(ROOT_INO, "clean.txt").unwrap();
+    assert_eq!(ov2.read(clean.ino, 0, 100).unwrap(), b"known good payload");
+    assert!(ov2.lookup(ROOT_INO, "half_mutated.tmp").is_err());
+    assert!(ov2.preserved_staging_count() >= 1);
+
+    // 4. Scoped `discard_preserved_archives` cleans up the poisoned dump without harming `clean.txt`
+    ov2.discard_preserved_archives().unwrap();
+    assert_eq!(ov2.read(clean.ino, 0, 100).unwrap(), b"known good payload");
+    let dumps_left = std::fs::read_dir(&sd)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .any(|n| n.starts_with("pending_manifest.poisoned."));
+    assert!(!dumps_left, "discard_preserved_archives should clean poisoned manifest dumps");
 
     let _ = std::fs::remove_dir_all(&root);
 }
