@@ -372,6 +372,7 @@ struct DaemonState {
     active: Option<ActiveMountState>,
     mount_in_progress: bool,
     shutting_down: bool,
+    shutdown_pending: u32,
     hardware_ops: usize,
     auto_mount: bool,
     last_media_sig: Option<String>,
@@ -393,6 +394,19 @@ impl Drop for MountInProgressGuard {
         let mut g = lock_state(&self.state);
         g.mount_in_progress = false;
         self.cv.notify_all();
+    }
+}
+
+/// RAII guard tracking interactive or signal shutdown requests that are currently waiting
+/// for an in-flight sync/unmount to finish before committing `shutting_down = true`.
+struct ShutdownPendingGuard {
+    state: Arc<Mutex<DaemonState>>,
+}
+
+impl Drop for ShutdownPendingGuard {
+    fn drop(&mut self) {
+        let mut g = lock_state(&self.state);
+        g.shutdown_pending = g.shutdown_pending.saturating_sub(1);
     }
 }
 
@@ -969,8 +983,9 @@ fn build_status_json(state: &mut DaemonState, drives_json: &str) -> String {
     };
 
     format!(
-        "{{\"ok\":true,\"shutting_down\":{},\"macfuse5_available\":{macfuse_available},\"macfuse5_state\":{},\"auto_mount\":{},\"detected_blank\":{blank_json},\"progress_phase\":{},\"progress_done\":{prog_done},\"progress_total\":{prog_total},\"drives\":{drives_json},\"active\":{active_json},\"last_error\":{},\"logs\":{logs_json}}}",
+        "{{\"ok\":true,\"shutting_down\":{},\"shutdown_pending\":{},\"macfuse5_available\":{macfuse_available},\"macfuse5_state\":{},\"auto_mount\":{},\"detected_blank\":{blank_json},\"progress_phase\":{},\"progress_done\":{prog_done},\"progress_total\":{prog_total},\"drives\":{drives_json},\"active\":{active_json},\"last_error\":{},\"logs\":{logs_json}}}",
         state.shutting_down,
+        state.shutdown_pending > 0,
         json_escape(mf_state.as_str()),
         state.auto_mount,
         json_escape(&prog_phase),
@@ -1053,6 +1068,13 @@ fn graceful_shutdown_active(
     is_signal: bool,
     force: bool,
 ) -> Result<(), String> {
+    let _pending_guard = {
+        let mut guard = lock_state(state_arc);
+        guard.shutdown_pending = guard.shutdown_pending.saturating_add(1);
+        ShutdownPendingGuard {
+            state: Arc::clone(state_arc),
+        }
+    };
     let (active, progress) = {
         let mut guard = lock_state(state_arc);
         // If this is an OS signal or forced shutdown, mark `shutting_down` immediately so
@@ -2144,6 +2166,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
         active: None,
         mount_in_progress: false,
         shutting_down: false,
+        shutdown_pending: 0,
         hardware_ops: 0,
         auto_mount: true,
         last_media_sig: None,

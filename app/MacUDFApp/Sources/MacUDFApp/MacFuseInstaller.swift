@@ -6,7 +6,7 @@ private let officialMacFuseTeamID = "3T5GSNBU6W"
 private let macFuseLatestReleaseAPI = URL(string: "https://api.github.com/repos/macfuse/macfuse/releases/latest")!
 let macFuseOfficialWebsiteURL = URL(string: "https://macfuse.github.io/")!
 private var macUDFUserAgent: String {
-    let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.4.1"
+    let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.4.2"
     return "MacUDF/\(ver)"
 }
 

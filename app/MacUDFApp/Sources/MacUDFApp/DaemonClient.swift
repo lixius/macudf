@@ -771,7 +771,7 @@ final class MacUDFController: ObservableObject {
                     command: ["cmd": "status"],
                     timeoutSecs: 5
                 ), let st = try? JSONDecoder().decode(DaemonStatus.self, from: stData),
-                   (st.shuttingDown == true || st.active?.isSyncing == true) {
+                   (st.shuttingDown == true || st.shutdownPending == true || st.active?.isSyncing == true) {
                     return .stillBurning
                 }
                 return .forceTerminate
@@ -819,7 +819,10 @@ final class MacUDFController: ObservableObject {
                     if let st {
                         consecutiveFailures = 0
                         self.status = st
-                        if st.shuttingDown != true && st.active?.isSyncing != true {
+                        if st.shuttingDown != true
+                            && st.shutdownPending != true
+                            && st.active?.isSyncing != true
+                        {
                             self.didSendShutdown = false
                             self.isBusy = false
                             self.busyLabel = ""

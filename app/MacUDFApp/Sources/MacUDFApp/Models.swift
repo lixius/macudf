@@ -14,6 +14,7 @@ struct DaemonStatus: Codable, Sendable {
     let ok: Bool
     let error: String?
     let shuttingDown: Bool?
+    let shutdownPending: Bool?
     let macfuse5Available: Bool?
     let macfuse5State: String?
     let autoMount: Bool?
@@ -29,6 +30,7 @@ struct DaemonStatus: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case ok, error, drives, active, logs
         case shuttingDown = "shutting_down"
+        case shutdownPending = "shutdown_pending"
         case macfuse5Available = "macfuse5_available"
         case macfuse5State = "macfuse5_state"
         case autoMount = "auto_mount"
