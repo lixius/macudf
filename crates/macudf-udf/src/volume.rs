@@ -2268,6 +2268,94 @@ impl<D: OpticalDevice> UdfVolume<D> {
         })
     }
 
+    /// Repair a deep-recovered disc (whose tail contained an interrupted burn without a VAT,
+    /// but whose hardware track is still appendable and undamaged) by appending a fresh VAT
+    /// snapshot at the current NWA, restoring fast-mount and appendability.
+    pub fn repair_vat_at_nwa(&mut self) -> Result<VolumeInfo> {
+        if !self.recovered_from_interrupted_burn {
+            return self.info();
+        }
+        let orig_vat = self
+            .vat
+            .as_ref()
+            .ok_or_else(|| UdfError::ReadOnly("Volume has no loaded VAT".into()))?
+            .clone();
+        if !orig_vat.is_udf201 {
+            return Err(UdfError::ReadOnly(
+                "Legacy UDF 1.50 VAT volume cannot be repaired in-place".into(),
+            ));
+        }
+
+        let cfg = self.device.get_configuration()?;
+        let disc = self.device.read_disc_info()?;
+        let track = self.device.active_track_info()?;
+        if disc.disc_status == DiscStatus::Complete || !track.nwa_valid || track.damage {
+            return Err(UdfError::ReadOnly(
+                "Track is finalized or hardware-damaged; cannot append repair VAT".into(),
+            ));
+        }
+        if track.next_writable_address < self.vds.partition_start {
+            return Err(UdfError::InvalidUdf(format!(
+                "NWA {} is before partition start {}",
+                track.next_writable_address, self.vds.partition_start
+            )));
+        }
+
+        let nwa_abs = track.next_writable_address;
+        let mut cur_phys_lbn = nwa_abs - self.vds.partition_start;
+        let ts = UdfTimestamp::now_utc();
+        let tag_serial = self.vds.tag_serial;
+
+        let mut new_vat = orig_vat;
+        new_vat.prev_vat_lbn = self.vat_icb_phys_lbn.unwrap_or(NO_PREV_VAT);
+
+        let mut out_sectors: Vec<[u8; SECTOR_SIZE]> = Vec::new();
+        if cfg.current_profile.is_dvd() {
+            let vat_sec_count = vat_sector_count(&new_vat);
+            let end_lba = nwa_abs as usize + vat_sec_count;
+            let rem = end_lba % 16;
+            if rem != 0 {
+                let pad = 16 - rem;
+                out_sectors.resize(pad, [0u8; SECTOR_SIZE]);
+                cur_phys_lbn += pad as u32;
+            }
+        }
+
+        let (vat_secs, new_vat_icb_phys_lbn) =
+            build_vat_sectors(&new_vat, cur_phys_lbn, tag_serial, ts);
+        out_sectors.extend(vat_secs);
+
+        if out_sectors.len() > track.free_blocks as usize {
+            return Err(UdfError::NoSpace {
+                needed_sectors: out_sectors.len() as u32,
+                free_sectors: track.free_blocks,
+            });
+        }
+
+        self.device
+            .set_write_params_incremental(cfg.current_profile)?;
+        let mut flat = Vec::with_capacity(out_sectors.len() * SECTOR_SIZE);
+        for s in &out_sectors {
+            flat.extend_from_slice(s);
+        }
+        if let Some(p) = self.device.progress() {
+            p.begin("正在 NWA 处补写修复 VAT...", flat.len() as u64);
+        }
+        self.device.write_sectors(nwa_abs, &flat)?;
+        if let Some(p) = self.device.progress() {
+            p.set_phase("正在刷新光驱缓存...");
+        }
+        self.device.synchronize_cache()?;
+        if let Some(p) = self.device.progress() {
+            p.clear();
+        }
+
+        self.vat = Some(new_vat);
+        self.vat_icb_phys_lbn = Some(new_vat_icb_phys_lbn);
+        self.recovered_from_interrupted_burn = false;
+        self.info()
+    }
+
     /// Close the current session (compat eject for legacy players/macOS Finder) or finalize the disc.
     ///
     /// For CD-R multi-session compatibility:

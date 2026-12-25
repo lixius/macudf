@@ -68,6 +68,37 @@ pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
     }
 }
 
+/// Inspect the kernel mount table via `/sbin/mount` (non-blocking; does not touch vnodes)
+/// to verify `mountpoint` is actually mounted as an NFS or macFUSE filesystem before escalating
+/// to force unmount.
+fn is_active_macudf_mountpoint(mountpoint: &Path) -> bool {
+    let Ok(out) = Command::new("/sbin/mount").output() else {
+        return true; // fail-open to existing unmount path if /sbin/mount cannot run
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mp_str = mountpoint.to_string_lossy();
+    let needle = format!(" on {mp_str} (");
+    let canonical_needle = mountpoint
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .and_then(|cp| mountpoint.file_name().map(|f| cp.join(f)))
+        .map(|p| format!(" on {} (", p.to_string_lossy()));
+    for line in text.lines() {
+        let matched = line.contains(&needle)
+            || canonical_needle
+                .as_ref()
+                .is_some_and(|cn| line.contains(cn.as_str()));
+        if matched {
+            let lower = line.to_lowercase();
+            return lower.contains("(nfs")
+                || lower.contains("macfuse")
+                || lower.contains("fuse")
+                || lower.contains("fskit");
+        }
+    }
+    false
+}
+
 /// Bounded-time unmount helper that NEVER touches a timed-out vnode with `stat()`/`rmdir()`,
 /// preventing daemon threads from entering uninterruptible kernel sleep (`U` state).
 /// Returns `true` when the mount detached cleanly and the empty mountpoint directory was removed.
@@ -80,6 +111,12 @@ pub(crate) fn bounded_unmount(mountpoint: &Path) -> bool {
         }
         CmdOutcome::TimedOut => return false,
         CmdOutcome::Failed => {}
+    }
+
+    // Verify the path is still an active NFS/FUSE mountpoint before escalating to force unmount!
+    if !is_active_macudf_mountpoint(mountpoint) {
+        let _ = fs::remove_dir(mountpoint);
+        return true;
     }
 
     match run_cmd_with_timeout(

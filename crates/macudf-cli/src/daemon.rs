@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use macudf_mmc::{
     BurnProgress, CDR_700M_SECTORS, DVDR_4G7_SECTORS, MockMediaKind, MockOpticalDevice,
@@ -21,7 +21,7 @@ use macudf_mount::{
     register_fskit_extension,
 };
 use macudf_udf::UdfVolume;
-use macudf_vfs::{OverlayFs, SyncReport};
+use macudf_vfs::{OverlayFs, SyncReport, execute_staging_export};
 
 #[cfg(target_os = "macos")]
 use macudf_mmc::{MacOpticalTransport, MmcDrive, OpticalMountBlocker, list_drives};
@@ -75,14 +75,15 @@ fn acquire_daemon_lock(socket_path: &Path) -> Result<File, Box<dyn std::error::E
     }
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x0100;
 
     let lock_path = socket_path.with_extension("lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(O_NOFOLLOW);
+    let file = opts.open(&lock_path)?;
     let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
     let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
     if rc != 0 {
@@ -256,6 +257,12 @@ struct CachedMountSnapshot {
     free_bytes: u64,
     staged_bytes: u64,
     dirty_count: usize,
+    recovered_pending_count: usize,
+    preserved_staging_count: usize,
+    awaiting_recovery_confirm: bool,
+    journal_mismatch: bool,
+    can_repair_vat: bool,
+    staging_dir: String,
     vat_lba: Option<u32>,
     nwa: u32,
     changes_json: String,
@@ -326,6 +333,12 @@ impl CachedMountSnapshot {
             free_bytes,
             staged_bytes: pending.total_staged_bytes,
             dirty_count: pending.change_count(),
+            recovered_pending_count: fs_guard.recovered_pending_count(),
+            preserved_staging_count: fs_guard.preserved_staging_count(),
+            awaiting_recovery_confirm: fs_guard.is_awaiting_recovery_confirm(),
+            journal_mismatch: fs_guard.journal_mismatch(),
+            can_repair_vat: fs_guard.can_repair_interrupted_burn(),
+            staging_dir: fs_guard.staging_dir().to_string_lossy().into_owned(),
             vat_lba: vi.vat_icb_lba,
             nwa: vi.next_writable_address,
             changes_json: changes_arr,
@@ -340,6 +353,9 @@ struct ActiveMountState {
     physical_entry_id: Option<u64>,
     disconnect_warned: bool,
     auto_sync_secs: u64,
+    auto_sync_failures: u32,
+    auto_sync_next_retry: Option<Instant>,
+    auto_sync_paused: bool,
     is_syncing: bool,
     is_unmounting: bool,
     cached_snapshot: CachedMountSnapshot,
@@ -355,6 +371,7 @@ struct DaemonState {
     staging_root: PathBuf,
     active: Option<ActiveMountState>,
     mount_in_progress: bool,
+    shutting_down: bool,
     hardware_ops: usize,
     auto_mount: bool,
     last_media_sig: Option<String>,
@@ -364,6 +381,19 @@ struct DaemonState {
     mount_blocker: Option<Arc<OpticalMountBlocker>>,
     logs: VecDeque<String>,
     last_error: Option<String>,
+}
+
+struct MountInProgressGuard {
+    state: Arc<Mutex<DaemonState>>,
+    cv: Arc<Condvar>,
+}
+
+impl Drop for MountInProgressGuard {
+    fn drop(&mut self) {
+        let mut g = lock_state(&self.state);
+        g.mount_in_progress = false;
+        self.cv.notify_all();
+    }
 }
 
 /// RAII guard ensuring `is_syncing` / `is_unmounting` / `hardware_ops` are ALWAYS reset and
@@ -428,17 +458,51 @@ fn lock_state(m: &Mutex<DaemonState>) -> MutexGuard<'_, DaemonState> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn canonicalize_loose(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing_tail.push(name.to_os_string());
+        }
+        if let Ok(base) = fs::canonicalize(parent) {
+            let mut out = base;
+            for seg in missing_tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn is_path_inside_or_equal(candidate: &Path, forbidden: &Path) -> bool {
+    let cand = canonicalize_loose(candidate);
+    let forb = canonicalize_loose(forbidden);
+    cand == forb || cand.starts_with(&forb)
+}
+
 /// Execute 3-phase lock-free streaming sync against `fs_arc`:
 /// Phase 1 (brief lock): freeze snapshot & take `UdfVolume`
 /// Phase 2 (NO lock!):   stream 64 KiB chunks to optical laser
 /// Phase 3 (brief lock): restore `UdfVolume` & promote only unmodified nodes
 ///
 /// Fails closed if `Mutex<OverlayFs>` is poisoned (never burns potentially corrupted state).
-fn run_lock_free_sync(fs_arc: &Arc<Mutex<OverlayFs<AnyDevice>>>) -> Result<SyncReport, String> {
+fn run_lock_free_sync(
+    fs_arc: &Arc<Mutex<OverlayFs<AnyDevice>>>,
+    confirm_recovery: bool,
+) -> Result<SyncReport, String> {
     let prepared = {
         let mut guard = fs_arc.lock().map_err(|_| {
             "文件系统锁异常中毒，已中止刻录以保护一次写入光盘（暂存文件仍保留在磁盘）".to_string()
         })?;
+        if confirm_recovery {
+            guard.confirm_recovered_pending();
+        }
         match guard.prepare_sync() {
             Ok(Some(p)) => p,
             Ok(None) => {
@@ -463,6 +527,22 @@ fn run_lock_free_sync(fs_arc: &Arc<Mutex<OverlayFs<AnyDevice>>>) -> Result<SyncR
         "文件系统锁在刻录返回后异常中毒，暂存目录已保留".to_string()
     })?;
     guard.finish_sync(completed).map_err(|e| e.to_string())
+}
+
+fn run_lock_free_repair_vat(
+    fs_arc: &Arc<Mutex<OverlayFs<AnyDevice>>>,
+) -> Result<macudf_udf::VolumeInfo, String> {
+    let prepared = {
+        let mut guard = fs_arc
+            .lock()
+            .map_err(|_| "文件系统锁异常，无法修复 VAT".to_string())?;
+        guard.prepare_repair_vat().map_err(|e| e.to_string())?
+    };
+    let completed = prepared.execute();
+    let mut guard = fs_arc
+        .lock()
+        .map_err(|_| "文件系统锁在修复 VAT 后异常".to_string())?;
+    guard.finish_repair_vat(completed).map_err(|e| e.to_string())
 }
 
 // --- Zero-dependency RFC 8259 recursive-descent JSON object parser ---
@@ -786,10 +866,7 @@ fn pick_fresh_mountpoint(mount_root: &Path, label: &str) -> PathBuf {
     mount_root.join(format!("{base}_{}", std::process::id()))
 }
 
-fn build_status_json(state: &mut DaemonState) -> String {
-    let mf_state = macfuse5_state();
-    let macfuse_available = mf_state == macudf_mount::MacFuse5State::Ready;
-
+fn snapshot_drives_json() -> String {
     let mut drives_json = String::from("[");
     #[cfg(target_os = "macos")]
     {
@@ -815,6 +892,12 @@ fn build_status_json(state: &mut DaemonState) -> String {
         }
     }
     drives_json.push(']');
+    drives_json
+}
+
+fn build_status_json(state: &mut DaemonState, drives_json: &str) -> String {
+    let mf_state = macfuse5_state();
+    let macfuse_available = mf_state == macudf_mount::MacFuse5State::Ready;
 
     let active_json = if let Some(ref mut act) = state.active {
         if let Ok(fs_guard) = act.mounted.fs().try_lock() {
@@ -823,7 +906,7 @@ fn build_status_json(state: &mut DaemonState) -> String {
         let snap = &act.cached_snapshot;
 
         format!(
-            "{{\"drive_name\":{},\"media_profile\":{},\"label\":{},\"mountpoint\":{},\"backend\":{},\"fallback_reason\":{},\"read_only\":{},\"is_vat\":{},\"num_sessions\":{},\"active_track\":{},\"session_state\":{},\"total_bytes\":{},\"used_bytes\":{},\"live_data_bytes\":{},\"overhead_bytes\":{},\"free_bytes\":{},\"staged_bytes\":{},\"dirty_count\":{},\"is_syncing\":{},\"drive_disconnected\":{},\"auto_sync_secs\":{},\"vat_lba\":{},\"nwa\":{},\"changes\":{}}}",
+            "{{\"drive_name\":{},\"media_profile\":{},\"label\":{},\"mountpoint\":{},\"backend\":{},\"fallback_reason\":{},\"read_only\":{},\"is_vat\":{},\"num_sessions\":{},\"active_track\":{},\"session_state\":{},\"total_bytes\":{},\"used_bytes\":{},\"live_data_bytes\":{},\"overhead_bytes\":{},\"free_bytes\":{},\"staged_bytes\":{},\"dirty_count\":{},\"recovered_pending_count\":{},\"preserved_staging_count\":{},\"awaiting_recovery_confirm\":{},\"journal_mismatch\":{},\"can_repair_vat\":{},\"staging_dir\":{},\"is_syncing\":{},\"auto_sync_paused\":{},\"drive_disconnected\":{},\"auto_sync_secs\":{},\"vat_lba\":{},\"nwa\":{},\"changes\":{}}}",
             json_escape(&act.drive_name),
             json_escape(&act.media_profile),
             json_escape(&snap.label),
@@ -845,7 +928,14 @@ fn build_status_json(state: &mut DaemonState) -> String {
             snap.free_bytes,
             snap.staged_bytes,
             snap.dirty_count,
+            snap.recovered_pending_count,
+            snap.preserved_staging_count,
+            snap.awaiting_recovery_confirm,
+            snap.journal_mismatch,
+            snap.can_repair_vat,
+            json_escape(&snap.staging_dir),
             act.is_syncing,
+            act.auto_sync_paused,
             act.disconnect_warned,
             act.auto_sync_secs,
             match snap.vat_lba {
@@ -879,7 +969,8 @@ fn build_status_json(state: &mut DaemonState) -> String {
     };
 
     format!(
-        "{{\"ok\":true,\"macfuse5_available\":{macfuse_available},\"macfuse5_state\":{},\"auto_mount\":{},\"detected_blank\":{blank_json},\"progress_phase\":{},\"progress_done\":{prog_done},\"progress_total\":{prog_total},\"drives\":{drives_json},\"active\":{active_json},\"last_error\":{},\"logs\":{logs_json}}}",
+        "{{\"ok\":true,\"shutting_down\":{},\"macfuse5_available\":{macfuse_available},\"macfuse5_state\":{},\"auto_mount\":{},\"detected_blank\":{blank_json},\"progress_phase\":{},\"progress_done\":{prog_done},\"progress_total\":{prog_total},\"drives\":{drives_json},\"active\":{active_json},\"last_error\":{},\"logs\":{logs_json}}}",
+        state.shutting_down,
         json_escape(mf_state.as_str()),
         state.auto_mount,
         json_escape(&prog_phase),
@@ -890,12 +981,31 @@ fn build_status_json(state: &mut DaemonState) -> String {
     )
 }
 
-fn graceful_shutdown_active(state_arc: &Arc<Mutex<DaemonState>>, sync_cv: &Arc<Condvar>) {
+/// Enumerate drives OUTSIDE `state_arc` lock, then assemble full status JSON.
+fn build_status_for_state(state_arc: &Arc<Mutex<DaemonState>>) -> String {
+    let drives_json = snapshot_drives_json();
+    let mut guard = lock_state(state_arc);
+    build_status_json(&mut guard, &drives_json)
+}
+
+fn graceful_shutdown_active(
+    state_arc: &Arc<Mutex<DaemonState>>,
+    sync_cv: &Arc<Condvar>,
+    shutdown_flag: &Arc<AtomicBool>,
+    is_signal: bool,
+    force: bool,
+) -> Result<(), String> {
     let active = {
         let mut guard = lock_state(state_arc);
-        // Wait for any in-flight optical burn, format, or close-session to finish cleanly
-        // before taking `active` or letting the daemon process exit!
+        // Wait for ALL in-flight hardware ops AND mount_in_progress (including auto-mount)
+        // before taking `active`. If this is an OS signal or forced shutdown, mark shutting_down
+        // immediately so nothing new starts while waiting.
+        if is_signal || force {
+            guard.shutting_down = true;
+            shutdown_flag.store(true, Ordering::SeqCst);
+        }
         while guard.hardware_ops > 0
+            || guard.mount_in_progress
             || guard
                 .active
                 .as_ref()
@@ -903,22 +1013,86 @@ fn graceful_shutdown_active(state_arc: &Arc<Mutex<DaemonState>>, sync_cv: &Arc<C
         {
             guard = sync_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        guard.active.take()
-    };
-    if let Some(mut act) = active {
-        let fs_arc = Arc::clone(act.mounted.fs());
-        if let Ok(mut fsg) = fs_arc.lock() {
-            fsg.set_draining(true);
+
+        // For interactive Quit (not signal, not force), re-check active writes AFTER waiting
+        // under the lock before taking `active` or committing to shutdown!
+        if !is_signal && !force {
+            if let Some(ref act) = guard.active {
+                let busy_writing = act
+                    .mounted
+                    .fs()
+                    .lock()
+                    .map(|g| g.is_actively_writing(Duration::from_secs(2)))
+                    .unwrap_or(false);
+                if busy_writing {
+                    let msg = "检测到访达或应用正在写入文件，请等待拷贝完成后再退出";
+                    guard.last_error = Some(msg.into());
+                    guard.log(msg);
+                    return Err(msg.into());
+                }
+            }
         }
-        let sync_res = run_lock_free_sync(&fs_arc);
-        if let Err(ref e) = sync_res {
+
+        // Atomically commit to shutting down, take `active`, and increment `hardware_ops`
+        // under the SAME lock so a concurrent SIGTERM/SIGHUP waits for THIS shutdown burn!
+        guard.shutting_down = true;
+        shutdown_flag.store(true, Ordering::SeqCst);
+        let taken = guard.active.take();
+        if taken.is_some() {
+            guard.hardware_ops += 1;
+        }
+        taken
+    };
+
+    if let Some(mut act) = active {
+        let _hw_guard = ActiveOpGuard::new(
+            Arc::clone(state_arc),
+            Arc::clone(sync_cv),
+            false,
+            false,
+            true,
+        );
+        let fs_arc = Arc::clone(act.mounted.fs());
+        let (actively_writing, awaiting_confirm) = if let Ok(mut fsg) = fs_arc.lock() {
+            let writing = fsg.is_actively_writing(Duration::from_secs(2));
+            let awaiting = fsg.is_awaiting_recovery_confirm();
+            fsg.set_draining(true);
+            (writing, awaiting)
+        } else {
+            (false, false)
+        };
+
+        // Never burn half-copied files on an OS signal, and never silently burn unconfirmed
+        // recovered changes on exit — preserve staging_dir cleanly for next mount/export!
+        if (is_signal && actively_writing) || awaiting_confirm {
             let staging = fs_arc
                 .lock()
                 .map(|g| g.staging_dir().display().to_string())
                 .unwrap_or_else(|_| "(unknown)".into());
             eprintln!(
-                "[macudf-daemon] WARNING: sync failed on shutdown ({e}); uncommitted staging files preserved at {staging}"
+                "[macudf-daemon] WARNING: skipping burn on shutdown (signal_writing={}, awaiting_confirm={}); staged files preserved at {staging}",
+                is_signal && actively_writing,
+                awaiting_confirm
             );
+        } else {
+            let sync_res = run_lock_free_sync(&fs_arc, false);
+            if let Err(ref e) = sync_res {
+                let staging = fs_arc
+                    .lock()
+                    .map(|g| g.staging_dir().display().to_string())
+                    .unwrap_or_else(|_| "(unknown)".into());
+                eprintln!(
+                    "[macudf-daemon] WARNING: sync failed on shutdown ({e}); uncommitted staging files preserved at {staging}"
+                );
+            } else if fs_arc
+                .lock()
+                .map(|mut g| g.take_drain_write_rejected())
+                .unwrap_or(false)
+            {
+                eprintln!(
+                    "[macudf-daemon] WARNING: external write rejected during shutdown burn; verify last copied file integrity"
+                );
+            }
         }
         if let Ok(mut fsg) = fs_arc.lock() {
             fsg.set_prevent_medium_removal(false);
@@ -928,6 +1102,7 @@ fn graceful_shutdown_active(state_arc: &Arc<Mutex<DaemonState>>, sync_cv: &Arc<C
         }
         drop(act);
     }
+    Ok(())
 }
 
 fn handle_command(
@@ -941,25 +1116,23 @@ fn handle_command(
     };
     let cmd = req.get_str("cmd").unwrap_or_default();
     match cmd.as_str() {
-        "status" => {
-            let mut guard = lock_state(state_arc);
-            build_status_json(&mut guard)
-        }
+        "status" => build_status_for_state(state_arc),
         "refresh_macfuse" => {
             invalidate_macfuse5_cache();
-            let mut guard = lock_state(state_arc);
-            build_status_json(&mut guard)
+            build_status_for_state(state_arc)
         }
         "register_macfuse" => match register_fskit_extension() {
             Ok(output) => {
-                let mut guard = lock_state(state_arc);
-                guard.last_error = None;
-                if output.is_empty() {
-                    guard.log("macFUSE 5 FSKit 扩展注册命令执行成功");
-                } else {
-                    guard.log(format!("macFUSE 5 注册输出: {output}"));
+                {
+                    let mut guard = lock_state(state_arc);
+                    guard.last_error = None;
+                    if output.is_empty() {
+                        guard.log("macFUSE 5 FSKit 扩展注册命令执行成功");
+                    } else {
+                        guard.log(format!("macFUSE 5 注册输出: {output}"));
+                    }
                 }
-                build_status_json(&mut guard)
+                build_status_for_state(state_arc)
             }
             Err(e) => {
                 let mut guard = lock_state(state_arc);
@@ -972,11 +1145,26 @@ fn handle_command(
             let idx = req.get_u64("drive_index").unwrap_or(0) as usize;
             #[cfg(target_os = "macos")]
             {
-                let guard = lock_state(state_arc);
-                if guard.active.is_some() {
-                    return "{\"ok\":false,\"error\":\"Drive is currently mounted; inspect active status instead\"}".into();
+                {
+                    let mut guard = lock_state(state_arc);
+                    if guard.shutting_down {
+                        return "{\"ok\":false,\"error\":\"Daemon is shutting down\"}".into();
+                    }
+                    if guard.active.is_some()
+                        || guard.mount_in_progress
+                        || guard.hardware_ops > 0
+                    {
+                        return "{\"ok\":false,\"error\":\"Drive is currently mounted or busy; inspect active status instead\"}".into();
+                    }
+                    guard.hardware_ops += 1;
                 }
-                drop(guard);
+                let _probe_guard = ActiveOpGuard::new(
+                    Arc::clone(state_arc),
+                    Arc::clone(sync_cv),
+                    false,
+                    false,
+                    true,
+                );
 
                 let drives = match list_drives() {
                     Ok(d) => d,
@@ -1028,21 +1216,23 @@ fn handle_command(
         }
         "set_auto_mount" => {
             let enabled = req.get_bool("enabled").unwrap_or(true);
-            let mut guard = lock_state(state_arc);
-            guard.auto_mount = enabled;
-            #[cfg(target_os = "macos")]
-            if let Some(ref blocker) = guard.mount_blocker {
-                blocker.set_enabled(enabled);
-                if enabled {
-                    blocker.clear_allowlist();
+            {
+                let mut guard = lock_state(state_arc);
+                guard.auto_mount = enabled;
+                #[cfg(target_os = "macos")]
+                if let Some(ref blocker) = guard.mount_blocker {
+                    blocker.set_enabled(enabled);
+                    if enabled {
+                        blocker.clear_allowlist();
+                    }
                 }
+                guard.log(if enabled {
+                    "已开启插盘自动挂载"
+                } else {
+                    "已关闭插盘自动挂载（系统光盘挂载拦截已暂停）"
+                });
             }
-            guard.log(if enabled {
-                "已开启插盘自动挂载"
-            } else {
-                "已关闭插盘自动挂载（系统光盘挂载拦截已暂停）"
-            });
-            build_status_json(&mut guard)
+            build_status_for_state(state_arc)
         }
         "format" => {
             let idx = req.get_u64("drive_index").unwrap_or(0) as usize;
@@ -1051,6 +1241,9 @@ fn handle_command(
             {
                 let progress = {
                     let mut guard = lock_state(state_arc);
+                    if guard.shutting_down {
+                        return "{\"ok\":false,\"error\":\"Daemon is shutting down\"}".into();
+                    }
                     if guard.active.is_some() || guard.mount_in_progress || guard.hardware_ops > 0 {
                         return "{\"ok\":false,\"error\":\"Unmount active disc before formatting\"}".into();
                     }
@@ -1112,8 +1305,11 @@ fn handle_command(
 
             let (mount_root, staging_root, progress) = {
                 let mut guard = lock_state(state_arc);
-                if guard.active.is_some() || guard.mount_in_progress {
-                    return "{\"ok\":false,\"error\":\"A disc is already mounted or mounting\"}".into();
+                if guard.shutting_down {
+                    return "{\"ok\":false,\"error\":\"Daemon is shutting down\"}".into();
+                }
+                if guard.active.is_some() || guard.mount_in_progress || guard.hardware_ops > 0 {
+                    return "{\"ok\":false,\"error\":\"A disc is already mounted or busy\"}".into();
                 }
                 guard.mount_in_progress = true;
                 (
@@ -1123,14 +1319,10 @@ fn handle_command(
                 )
             };
 
-            struct MountInProgressReset<'a>(&'a Arc<Mutex<DaemonState>>);
-            impl Drop for MountInProgressReset<'_> {
-                fn drop(&mut self) {
-                    let mut g = lock_state(self.0);
-                    g.mount_in_progress = false;
-                }
-            }
-            let _mount_guard = MountInProgressReset(state_arc);
+            let _mount_guard = MountInProgressGuard {
+                state: Arc::clone(state_arc),
+                cv: Arc::clone(sync_cv),
+            };
 
             let open_res: Result<(AnyDevice, String, String, Option<u64>), String> =
                 if cmd == "mount_image" {
@@ -1242,46 +1434,51 @@ fn handle_command(
                 Ok(mounted) => {
                     let backend_desc = mounted.backend().to_string();
                     let fb = mounted.fallback_reason().map(|s| s.to_string());
-                    let mut guard = lock_state(state_arc);
-                    if guard.active.is_some() {
-                        let mut m = mounted;
-                        let _ = m.unmount();
-                        return "{\"ok\":false,\"error\":\"Another disc became mounted concurrently\"}".into();
-                    }
-                    guard.last_error = None;
-                    guard.detected_blank = None;
-                    guard.log(format!(
-                        "Mounted '{}' at {} via {}{}",
-                        label,
-                        mp.display(),
-                        backend_desc,
-                        fb.as_deref()
-                            .map(|r| format!(" (fallback: {r})"))
-                            .unwrap_or_default()
-                    ));
-                    if recovered_vat {
-                        guard.log("警告：检测到上次刻录中断，已回滚到上一个完整 VAT 快照并以只读模式挂载以保护数据");
-                    }
-                    if journal_mismatch {
-                        guard.log("警告：检测到残留暂存清单与光盘 VAT 状态不一致（可能已在其他设备修改），已保留原暂存文件且未自动恢复");
-                    }
-                    if recovered_pending > 0 {
+                    {
+                        let mut guard = lock_state(state_arc);
+                        if guard.active.is_some() || guard.shutting_down {
+                            let mut m = mounted;
+                            let _ = m.unmount();
+                            return "{\"ok\":false,\"error\":\"Another disc became mounted concurrently or daemon is shutting down\"}".into();
+                        }
+                        guard.last_error = None;
+                        guard.detected_blank = None;
                         guard.log(format!(
-                            "已从上次未完成会话恢复 {recovered_pending} 项待刻录变更（已暂停自动同步，请确认后点击立即同步）"
+                            "Mounted '{}' at {} via {}{}",
+                            label,
+                            mp.display(),
+                            backend_desc,
+                            fb.as_deref()
+                                .map(|r| format!(" (fallback: {r})"))
+                                .unwrap_or_default()
                         ));
+                        if recovered_vat {
+                            guard.log("警告：检测到上次刻录中断，已回滚到上一个完整 VAT 快照并以只读模式挂载以保护数据");
+                        }
+                        if journal_mismatch {
+                            guard.log("警告：检测到残留暂存清单与光盘 VAT 状态不一致（可能已在其他设备修改），已保留原暂存文件且未自动恢复");
+                        }
+                        if recovered_pending > 0 {
+                            guard.log(format!(
+                                "已从上次未完成会话恢复 {recovered_pending} 项待刻录变更（已暂停自动同步，请确认后点击立即同步）"
+                            ));
+                        }
+                        guard.active = Some(ActiveMountState {
+                            mounted,
+                            drive_name,
+                            media_profile,
+                            physical_entry_id,
+                            disconnect_warned: false,
+                            auto_sync_secs,
+                            auto_sync_failures: 0,
+                            auto_sync_next_retry: None,
+                            auto_sync_paused: false,
+                            is_syncing: false,
+                            is_unmounting: false,
+                            cached_snapshot: initial_snapshot,
+                        });
                     }
-                    guard.active = Some(ActiveMountState {
-                        mounted,
-                        drive_name,
-                        media_profile,
-                        physical_entry_id,
-                        disconnect_warned: false,
-                        auto_sync_secs,
-                        is_syncing: false,
-                        is_unmounting: false,
-                        cached_snapshot: initial_snapshot,
-                    });
-                    build_status_json(&mut guard)
+                    build_status_for_state(state_arc)
                 }
                 Err(e) => {
                     let mut guard = lock_state(state_arc);
@@ -1292,8 +1489,174 @@ fn handle_command(
             }
         }
         "sync" => {
+            let confirm_recovery = req.get_bool("confirm_recovery").unwrap_or(false);
             let fs_arc = {
                 let mut guard = lock_state(state_arc);
+                if guard.shutting_down {
+                    return "{\"ok\":false,\"error\":\"Daemon is shutting down\"}".into();
+                }
+                let Some(ref mut act) = guard.active else {
+                    return "{\"ok\":false,\"error\":\"No mounted disc\"}".into();
+                };
+                if act.is_syncing || act.is_unmounting {
+                    return "{\"ok\":false,\"error\":\"同步或卸载正在进行中，请稍候\"}".into();
+                }
+                act.is_syncing = true;
+                act.auto_sync_failures = 0;
+                act.auto_sync_next_retry = None;
+                act.auto_sync_paused = false;
+                let fs_arc = Arc::clone(act.mounted.fs());
+                guard.hardware_ops += 1;
+                fs_arc
+            };
+            let op_guard = ActiveOpGuard::new(
+                Arc::clone(state_arc),
+                Arc::clone(sync_cv),
+                true,
+                false,
+                true,
+            );
+            let sync_res = run_lock_free_sync(&fs_arc, confirm_recovery);
+            drop(op_guard);
+
+            match sync_res {
+                Ok(rep) => {
+                    {
+                        let mut guard = lock_state(state_arc);
+                        guard.last_error = None;
+                        if rep.ops_committed > 0 {
+                            guard.log(format!(
+                                "Synced {} op(s), {} bytes -> VAT LBA {:?}, NWA {}",
+                                rep.ops_committed, rep.bytes_written, rep.new_vat_lba, rep.new_nwa
+                            ));
+                        } else {
+                            guard.log("Already up to date (nothing to sync)");
+                        }
+                    }
+                    build_status_for_state(state_arc)
+                }
+                Err(e) => {
+                    let mut guard = lock_state(state_arc);
+                    guard.last_error = Some(e.clone());
+                    guard.log(format!("Sync failed: {e}"));
+                    format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e))
+                }
+            }
+        }
+        "set_auto_sync" => {
+            let secs = req.get_u64("secs").unwrap_or(0);
+            {
+                let mut guard = lock_state(state_arc);
+                if let Some(ref mut act) = guard.active {
+                    act.auto_sync_secs = secs;
+                    act.auto_sync_failures = 0;
+                    act.auto_sync_next_retry = None;
+                    act.auto_sync_paused = false;
+                    guard.log(if secs == 0 {
+                        "Auto-sync set to manual only".into()
+                    } else {
+                        format!("Auto-sync idle delay set to {secs}s")
+                    });
+                }
+            }
+            build_status_for_state(state_arc)
+        }
+        "export_staging" => {
+            let Some(dest_dir) = req.get_str("dest_dir") else {
+                return "{\"ok\":false,\"error\":\"missing dest_dir\"}".into();
+            };
+            let dest_path = PathBuf::from(&dest_dir);
+            let (fs_arc, mountpoint) = {
+                let guard = lock_state(state_arc);
+                let Some(ref act) = guard.active else {
+                    return "{\"ok\":false,\"error\":\"No mounted disc\"}".into();
+                };
+                (
+                    Arc::clone(act.mounted.fs()),
+                    act.mounted.mountpoint().to_path_buf(),
+                )
+            };
+            // Snapshot export file plan under brief lock, then copy COMPLETELY LOCK-FREE
+            // (prevents self-deadlock if user picked a path inside the mountpoint, and keeps
+            // Finder responsive while copying multi-GB staged files!).
+            let (plan, staging_dir) = match fs_arc.lock() {
+                Ok(g) => (g.plan_staging_export(), g.staging_dir().to_path_buf()),
+                Err(_) => return "{\"ok\":false,\"error\":\"文件系统锁异常\"}".into(),
+            };
+            if is_path_inside_or_equal(&dest_path, &mountpoint) {
+                return "{\"ok\":false,\"error\":\"不能将暂存文件导出到当前光盘挂载点内，请选择 Mac 本地文件夹\"}".into();
+            }
+            if is_path_inside_or_equal(&dest_path, &staging_dir) {
+                return "{\"ok\":false,\"error\":\"不能导出到暂存目录自身，请选择其他本地文件夹\"}".into();
+            }
+            match execute_staging_export(&plan, &dest_path) {
+                Ok(count) => {
+                    let mut guard = lock_state(state_arc);
+                    guard.last_error = None;
+                    guard.log(format!("已导出 {count} 个未刻录暂存文件至 {dest_dir}"));
+                    format!("{{\"ok\":true,\"exported_count\":{count}}}")
+                }
+                Err(e) => {
+                    let mut guard = lock_state(state_arc);
+                    guard.last_error = Some(e.to_string());
+                    guard.log(format!("导出暂存文件失败: {e}"));
+                    format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))
+                }
+            }
+        }
+        "discard_staging" => {
+            let scope = req.get_str("scope").unwrap_or_else(|| "recovered".into());
+            let fs_arc = {
+                let guard = lock_state(state_arc);
+                if guard.shutting_down {
+                    return "{\"ok\":false,\"error\":\"Daemon is shutting down\"}".into();
+                }
+                let Some(ref act) = guard.active else {
+                    return "{\"ok\":false,\"error\":\"No mounted disc\"}".into();
+                };
+                if act.is_syncing || act.is_unmounting {
+                    return "{\"ok\":false,\"error\":\"同步或卸载正在进行中，请稍候\"}".into();
+                }
+                Arc::clone(act.mounted.fs())
+            };
+            let res = fs_arc
+                .lock()
+                .map_err(|_| "文件系统锁异常".to_string())
+                .and_then(|mut g| {
+                    if scope == "preserved" {
+                        g.discard_preserved_archives()
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        g.discard_pending_and_preserved().map_err(|e| e.to_string())
+                    }
+                });
+            match res {
+                Ok(()) => {
+                    {
+                        let mut guard = lock_state(state_arc);
+                        guard.last_error = None;
+                        guard.log(if scope == "preserved" {
+                            "已清理保留的历史未刻录暂存归档"
+                        } else {
+                            "已放弃上次中断会话恢复的待刻录变更"
+                        });
+                    }
+                    build_status_for_state(state_arc)
+                }
+                Err(e) => {
+                    let mut guard = lock_state(state_arc);
+                    guard.last_error = Some(e.clone());
+                    format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e))
+                }
+            }
+        }
+        "repair_vat" => {
+            let fs_arc = {
+                let mut guard = lock_state(state_arc);
+                if guard.shutting_down {
+                    return "{\"ok\":false,\"error\":\"Daemon is shutting down\"}".into();
+                }
                 let Some(ref mut act) = guard.active else {
                     return "{\"ok\":false,\"error\":\"No mounted disc\"}".into();
                 };
@@ -1312,42 +1675,27 @@ fn handle_command(
                 false,
                 true,
             );
-            let sync_res = run_lock_free_sync(&fs_arc);
+            let res = run_lock_free_repair_vat(&fs_arc);
             drop(op_guard);
-
-            let mut guard = lock_state(state_arc);
-            match sync_res {
-                Ok(rep) => {
-                    guard.last_error = None;
-                    if rep.ops_committed > 0 {
+            match res {
+                Ok(vi) => {
+                    {
+                        let mut guard = lock_state(state_arc);
+                        guard.last_error = None;
                         guard.log(format!(
-                            "Synced {} op(s), {} bytes -> VAT LBA {:?}, NWA {}",
-                            rep.ops_committed, rep.bytes_written, rep.new_vat_lba, rep.new_nwa
+                            "已在 NWA 补写修复 VAT（新 VAT LBA {:?}），光盘已恢复读写",
+                            vi.vat_icb_lba
                         ));
-                    } else {
-                        guard.log("Already up to date (nothing to sync)");
                     }
-                    build_status_json(&mut guard)
+                    build_status_for_state(state_arc)
                 }
                 Err(e) => {
+                    let mut guard = lock_state(state_arc);
                     guard.last_error = Some(e.clone());
-                    guard.log(format!("Sync failed: {e}"));
+                    guard.log(format!("修复 VAT 失败: {e}"));
                     format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e))
                 }
             }
-        }
-        "set_auto_sync" => {
-            let secs = req.get_u64("secs").unwrap_or(0);
-            let mut guard = lock_state(state_arc);
-            if let Some(ref mut act) = guard.active {
-                act.auto_sync_secs = secs;
-                guard.log(if secs == 0 {
-                    "Auto-sync set to manual only".into()
-                } else {
-                    format!("Auto-sync idle delay set to {secs}s")
-                });
-            }
-            build_status_json(&mut guard)
         }
         "unmount" => {
             let sync_first = req.get_bool("sync_first").unwrap_or(true);
@@ -1379,27 +1727,27 @@ fn handle_command(
                 true,
             );
 
-            // Layer 1 & 2 active-copy guard BEFORE freezing: reject cleanly if any FUSE3 write
-            // handle is open OR any write arrived within the last 2s (covers stateless NFSv3 too!)
-            // so an ongoing Finder copy is never interrupted with EROFS.
-            if sync_first {
-                let actively_writing = fs_arc
-                    .lock()
-                    .map(|g| g.is_actively_writing(Duration::from_secs(2)))
-                    .unwrap_or(false);
-                if actively_writing {
+            // Step 1: Under ONE atomic OverlayFs lock, check active writes AND freeze draining
+            // (eliminates any TOCTOU window between is_actively_writing and set_draining!).
+            {
+                let mut fsg = match fs_arc.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return "{\"ok\":false,\"error\":\"文件系统锁异常，请使用强制卸载\"}".into();
+                    }
+                };
+                if sync_first && fsg.is_actively_writing(Duration::from_secs(2)) {
                     let msg = "检测到访达或应用正在写入文件，请等待拷贝完成后再弹出";
+                    drop(fsg);
                     let mut guard = lock_state(state_arc);
                     guard.last_error = Some(msg.into());
                     guard.log(msg);
                     return format!("{{\"ok\":false,\"error\":{}}}", json_escape(msg));
                 }
-            }
-
-            // Step 1: Freeze new mutations while keeping mount live, then check Layer 3 race guard
-            if let Ok(mut fsg) = fs_arc.lock() {
                 fsg.set_draining(true);
             }
+
+            let mut late_write_warn: Option<&'static str> = None;
             if sync_first {
                 // Brief settle window to catch any write that raced into the freeze boundary
                 thread::sleep(Duration::from_millis(60));
@@ -1419,7 +1767,7 @@ fn handle_command(
                 }
 
                 progress.set_phase("正在同步缓存到光盘...");
-                let sync_res = run_lock_free_sync(&fs_arc);
+                let sync_res = run_lock_free_sync(&fs_arc, false);
                 if let Err(e) = sync_res {
                     if let Ok(mut fsg) = fs_arc.lock() {
                         fsg.set_draining(false);
@@ -1430,6 +1778,15 @@ fn handle_command(
                     guard.last_error = Some(err_msg.clone());
                     guard.log(err_msg.clone());
                     return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&err_msg));
+                }
+                if fs_arc
+                    .lock()
+                    .map(|mut g| g.take_drain_write_rejected())
+                    .unwrap_or(false)
+                {
+                    late_write_warn = Some(
+                        "卸载刻录期间拦截到外部写入请求，请核对最后拷贝的文件是否完整",
+                    );
                 }
             }
 
@@ -1450,7 +1807,8 @@ fn handle_command(
             let mut err_out = None;
             if let Ok(mut fsg) = fs_arc.lock() {
                 fsg.set_prevent_medium_removal(false);
-                if close_session || finalize || eject {
+                // Do NOT physically eject or close session if the VFS mountpoint failed to detach!
+                if unmount_warn.is_none() && (close_session || finalize || eject) {
                     progress.set_phase(if close_session {
                         "正在关闭会话并弹出光盘..."
                     } else {
@@ -1464,35 +1822,51 @@ fn handle_command(
             drop(act);
             progress.clear();
 
-            let mut guard = lock_state(state_arc);
-            if eject {
-                guard.last_media_sig = None;
-                guard.detected_blank = None;
-                #[cfg(target_os = "macos")]
-                if let Some(ref blocker) = guard.mount_blocker {
-                    blocker.clear_allowlist();
+            {
+                let mut guard = lock_state(state_arc);
+                if eject && unmount_warn.is_none() {
+                    guard.last_media_sig = None;
+                    guard.detected_blank = None;
+                    #[cfg(target_os = "macos")]
+                    if let Some(ref blocker) = guard.mount_blocker {
+                        blocker.clear_allowlist();
+                    }
+                }
+                if let Some(e) = err_out {
+                    guard.last_error = Some(e.clone());
+                    guard.log(format!(
+                        "Data synced cleanly, but eject/close reported warning: {e}"
+                    ));
+                    return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e));
+                }
+                if let Some(uw) = unmount_warn {
+                    let msg = if sync_first {
+                        format!("数据已同步至光盘，但卸载挂载点失败（已取消弹仓）：{uw}")
+                    } else {
+                        format!("已跳过同步，但卸载挂载点失败（本机暂存文件已保留）：{uw}")
+                    };
+                    guard.last_error = Some(msg.clone());
+                    guard.log(msg);
+                } else if let Some(lw) = late_write_warn {
+                    guard.last_error = Some(lw.into());
+                    guard.log(lw);
+                } else {
+                    guard.last_error = None;
+                    guard.log(if sync_first {
+                        format!("Unmounted cleanly (close_session={close_session}, eject={eject})")
+                    } else {
+                        "已强制卸载（跳过同步，未刻录的暂存文件已保留在本机目录）".into()
+                    });
                 }
             }
-            if let Some(uw) = unmount_warn {
-                guard.log(format!("Unmount notice: {uw}"));
-            }
-            if let Some(e) = err_out {
-                guard.last_error = Some(e.clone());
-                guard.log(format!("Data synced cleanly, but eject/close reported warning: {e}"));
-                return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e));
-            }
-            guard.last_error = None;
-            guard.log(if sync_first {
-                format!("Unmounted cleanly (close_session={close_session}, eject={eject})")
-            } else {
-                "已强制卸载（跳过同步，未刻录的暂存文件已保留在本机目录）".into()
-            });
-            build_status_json(&mut guard)
+            build_status_for_state(state_arc)
         }
         "shutdown" => {
-            graceful_shutdown_active(state_arc, sync_cv);
-            shutdown_flag.store(true, Ordering::SeqCst);
-            "{\"ok\":true}".into()
+            let force = req.get_bool("force").unwrap_or(false);
+            match graceful_shutdown_active(state_arc, sync_cv, shutdown_flag, false, force) {
+                Ok(()) => "{\"ok\":true}".into(),
+                Err(msg) => format!("{{\"ok\":false,\"error\":{}}}", json_escape(&msg)),
+            }
         }
         _ => format!(
             "{{\"ok\":false,\"error\":{}}}",
@@ -1604,6 +1978,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
         staging_root,
         active: None,
         mount_in_progress: false,
+        shutting_down: false,
         hardware_ops: 0,
         auto_mount: true,
         last_media_sig: None,
@@ -1633,20 +2008,30 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                 tick += 1;
 
                 let tick_res = catch_unwind(AssertUnwindSafe(|| {
-                    // 1. Flush debounced persistent journal & run idle auto-sync (lock-free streaming burn!)
+                    // 1. Flush debounced persistent journal & run idle auto-sync with exponential backoff
                     let should_sync = {
                         let mut guard = lock_state(&state_sync);
-                        let candidate = if let Some(ref mut act) = guard.active {
+                        let candidate = if guard.shutting_down {
+                            None
+                        } else if let Some(ref mut act) = guard.active {
                             if !act.is_syncing && !act.is_unmounting {
                                 if let Ok(mut fs_g) = act.mounted.fs().try_lock() {
                                     fs_g.flush_journal_if_dirty();
-                                    let ready = act.auto_sync_secs > 0 && {
-                                        let pending = fs_g.pending_summary();
-                                        pending.is_dirty()
-                                            && pending
-                                                .last_write_age_secs
-                                                .is_some_and(|age| age >= act.auto_sync_secs)
-                                    };
+                                    let backoff_ok = !act.disconnect_warned
+                                        && !act.auto_sync_paused
+                                        && act
+                                            .auto_sync_next_retry
+                                            .is_none_or(|t| Instant::now() >= t);
+                                    let ready = act.auto_sync_secs > 0
+                                        && backoff_ok
+                                        && !fs_g.is_awaiting_recovery_confirm()
+                                        && {
+                                            let pending = fs_g.pending_summary();
+                                            pending.is_dirty()
+                                                && pending
+                                                    .last_write_age_secs
+                                                    .is_some_and(|age| age >= act.auto_sync_secs)
+                                        };
                                     if ready {
                                         act.is_syncing = true;
                                         Some(Arc::clone(act.mounted.fs()))
@@ -1675,23 +2060,54 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                             false,
                             true,
                         );
-                        let res = run_lock_free_sync(&fs_arc);
+                        let res = run_lock_free_sync(&fs_arc, false);
                         drop(op_guard);
 
                         let mut guard = lock_state(&state_sync);
                         match res {
-                            Ok(rep) if rep.ops_committed > 0 => {
-                                guard.last_error = None;
-                                guard.log(format!(
-                                    "Auto-synced {} op(s), {} bytes -> VAT LBA {:?}",
-                                    rep.ops_committed, rep.bytes_written, rep.new_vat_lba
-                                ));
+                            Ok(rep) => {
+                                if let Some(ref mut act) = guard.active {
+                                    act.auto_sync_failures = 0;
+                                    act.auto_sync_next_retry = None;
+                                    act.auto_sync_paused = false;
+                                }
+                                if rep.ops_committed > 0 {
+                                    guard.last_error = None;
+                                    guard.log(format!(
+                                        "Auto-synced {} op(s), {} bytes -> VAT LBA {:?}",
+                                        rep.ops_committed, rep.bytes_written, rep.new_vat_lba
+                                    ));
+                                }
                             }
                             Err(e) => {
+                                let (failures, paused) = if let Some(ref mut act) = guard.active {
+                                    act.auto_sync_failures = act.auto_sync_failures.saturating_add(1);
+                                    let f = act.auto_sync_failures;
+                                    if f >= 3 || act.disconnect_warned {
+                                        act.auto_sync_paused = true;
+                                        act.auto_sync_next_retry = None;
+                                        (f, true)
+                                    } else {
+                                        let delay = if f == 1 { 30 } else { 60 };
+                                        act.auto_sync_next_retry =
+                                            Some(Instant::now() + Duration::from_secs(delay));
+                                        (f, false)
+                                    }
+                                } else {
+                                    (1, false)
+                                };
                                 guard.last_error = Some(e.clone());
-                                guard.log(format!("Auto-sync error: {e}"));
+                                if paused {
+                                    guard.log(format!(
+                                        "Auto-sync 连续失败 {failures} 次（{e}），已暂停自动同步以保护光盘，请检查后手动同步或强制卸载"
+                                    ));
+                                } else {
+                                    let next_s = if failures == 1 { 30 } else { 60 };
+                                    guard.log(format!(
+                                        "Auto-sync error (#{failures}): {e}（{next_s} 秒后退避重试）"
+                                    ));
+                                }
                             }
-                            _ => {}
                         }
                     }
 
@@ -1724,8 +2140,13 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                     #[cfg(target_os = "macos")]
                     if tick % 3 == 0 {
                         let (check_auto, prev_sig, mount_root, staging_root, progress, blocker) = {
-                            let g = lock_state(&state_sync);
-                            if g.active.is_some() || g.mount_in_progress || g.hardware_ops > 0 {
+                            let mut g = lock_state(&state_sync);
+                            if g.shutting_down
+                                || g.active.is_some()
+                                || g.mount_in_progress
+                                || g.hardware_ops > 0
+                                || !g.auto_mount
+                            {
                                 (
                                     false,
                                     None,
@@ -1735,8 +2156,9 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                     g.mount_blocker.clone(),
                                 )
                             } else {
+                                g.mount_in_progress = true;
                                 (
-                                    g.auto_mount,
+                                    true,
                                     g.last_media_sig.clone(),
                                     g.mount_root.clone(),
                                     g.staging_root.clone(),
@@ -1744,6 +2166,13 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                     g.mount_blocker.clone(),
                                 )
                             }
+                        };
+                        if !check_auto {
+                            return;
+                        }
+                        let _auto_mount_guard = MountInProgressGuard {
+                            state: Arc::clone(&state_sync),
+                            cv: Arc::clone(&sync_cv_bg),
                         };
                         if let Ok(drives) = list_drives() {
                             if let Some(d) = drives.first() {
@@ -1823,7 +2252,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                                                     Ok(mounted) => {
                                                                         let bdesc = mounted.backend().to_string();
                                                                         let mut g = lock_state(&state_sync);
-                                                                        if g.active.is_some() {
+                                                                        if g.active.is_some() || g.shutting_down {
                                                                             let mut m = mounted;
                                                                             let _ = m.unmount();
                                                                         } else {
@@ -1858,6 +2287,9 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                                                                 ),
                                                                                 disconnect_warned: false,
                                                                                 auto_sync_secs: 15,
+                                                                                auto_sync_failures: 0,
+                                                                                auto_sync_next_retry: None,
+                                                                                auto_sync_paused: false,
                                                                                 is_syncing: false,
                                                                                 is_unmounting: false,
                                                                                 cached_snapshot: init_snap,
@@ -1931,6 +2363,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
         })?;
 
     let active_clients = Arc::new(AtomicUsize::new(0));
+    let mut last_accept_err_log: Option<Instant> = None;
     while !shutdown.load(Ordering::Relaxed) && !DAEMON_SIGNAL_STOP.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -1964,17 +2397,26 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(40));
             }
-            Err(_) => {
+            Err(e) => {
+                if last_accept_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                    eprintln!("[macudf-daemon] WARNING: accept() transient error: {e}");
+                    last_accept_err_log = Some(Instant::now());
+                }
                 thread::sleep(Duration::from_millis(50));
             }
         }
     }
 
-    // Ensure SIGINT/SIGTERM/SIGHUP waits for any active burn, then flushes staged data and unmounts cleanly!
+    // Stop background watcher thread FIRST (preventing any new auto-mount/auto-sync),
+    // then wait for any in-flight shutdown/unmount/burn to finish and flush cleanly!
     shutdown.store(true, Ordering::SeqCst);
-    graceful_shutdown_active(&state_arc, &sync_cv);
-
+    {
+        let mut g = lock_state(&state_arc);
+        g.shutting_down = true;
+    }
     let _ = sync_thread.join();
+    let _ = graceful_shutdown_active(&state_arc, &sync_cv, &shutdown, true, true);
+
     let _ = fs::remove_file(socket_path);
     Ok(())
 }

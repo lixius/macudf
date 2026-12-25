@@ -334,9 +334,12 @@ final class MacUDFController: ObservableObject {
         }
     }
 
-    func syncNow() {
+    func syncNow(confirmRecovery: Bool = false) {
         runAction("正在刻录同步到光盘...") { sock in
-            let data = try UnixSocketRPC.send(socketPath: sock, command: ["cmd": "sync"])
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                command: ["cmd": "sync", "confirm_recovery": confirmRecovery]
+            )
             let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
@@ -426,6 +429,117 @@ final class MacUDFController: ObservableObject {
     func openInFinder() {
         if let mp = status?.active?.mountpoint {
             revealMountInFinder(path: mp)
+        }
+    }
+
+    func exportStagingToFolder() {
+        guard !isBusy else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "选择导出未刻录暂存文件的目标文件夹"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let destURL = panel.url else {
+            return
+        }
+        let destPath = destURL.path
+        runAction("正在导出未刻录暂存文件...") { sock in
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                command: ["cmd": "export_staging", "dest_dir": destPath]
+            )
+            let resp = try JSONDecoder().decode(ExportStagingResponse.self, from: data)
+            await MainActor.run {
+                if resp.ok {
+                    let count = resp.exportedCount ?? 0
+                    self.errorBanner = nil
+                    self.infoBanner = "已导出 \(count) 个未刻录文件至「\(destURL.lastPathComponent)」。"
+                    self.revealMountInFinder(path: destPath)
+                } else {
+                    self.errorBanner = resp.error ?? "导出暂存文件失败"
+                }
+            }
+            await self.refreshStatus()
+        }
+    }
+
+    private func confirmDestructiveAction(title: String, message: String, confirmButton: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        let confirm = alert.addButton(withTitle: confirmButton)
+        if #available(macOS 11.0, *) {
+            confirm.hasDestructiveAction = true
+        }
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    func discardRecoveredStaging(scope: String = "recovered") {
+        let confirmed: Bool
+        if scope == "preserved" {
+            confirmed = confirmDestructiveAction(
+                title: "确认永久删除保留的历史暂存文件？",
+                message: "删除后无法恢复这些未刻录文件。仅清理上次中断遗留的历史归档，不会影响本次会话新写入的文件。建议先点「导出未刻录文件…」。",
+                confirmButton: "确认删除历史暂存"
+            )
+        } else {
+            confirmed = confirmDestructiveAction(
+                title: "确认放弃从上次中断会话恢复的变更？",
+                message: "将丢弃这些未刻录的恢复变更并恢复为光盘当前已刻录内容（若本次会话已写入新文件则会被保护阻止）。建议先点「导出备份…」。",
+                confirmButton: "确认放弃恢复"
+            )
+        }
+        guard confirmed else { return }
+
+        let label = scope == "preserved" ? "正在清理保留的历史暂存..." : "正在放弃恢复的待刻录变更..."
+        runAction(label) { sock in
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                command: ["cmd": "discard_staging", "scope": scope]
+            )
+            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            await MainActor.run {
+                if resp.ok {
+                    self.status = resp
+                    self.errorBanner = nil
+                    self.infoBanner = scope == "preserved"
+                        ? "已清理保留的历史未刻录暂存文件。"
+                        : "已放弃恢复的待刻录变更。"
+                } else {
+                    self.errorBanner = resp.error ?? "清理暂存失败"
+                }
+            }
+        }
+    }
+
+    func repairVatAndUnlock() {
+        let confirmed = confirmDestructiveAction(
+            title: "确认在光盘 NWA 处补写修复 VAT？",
+            message: "此操作会在一次写入光盘当前 NWA 处追加写入一个新的 VAT 扇区以恢复可写状态，写入不可撤销。如有需要请先导出未刻录文件。",
+            confirmButton: "确认补写 VAT"
+        )
+        guard confirmed else { return }
+
+        runAction("正在 NWA 处补写修复 VAT 并恢复可写...") { sock in
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                command: ["cmd": "repair_vat"]
+            )
+            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            await MainActor.run {
+                if resp.ok {
+                    self.status = resp
+                    self.errorBanner = nil
+                    self.infoBanner = "已在光盘 NWA 处补写修复 VAT，光盘已恢复读写。"
+                } else {
+                    self.errorBanner = resp.error ?? "修复 VAT 失败"
+                }
+            }
         }
     }
 
@@ -599,19 +713,55 @@ final class MacUDFController: ObservableObject {
         let sock = socketPath
         let proc = daemonProcess
         Task {
-            let cleanShutdown = await Task.detached { () -> Bool in
-                (try? UnixSocketRPC.send(
+            enum QuitOutcome: Sendable {
+                case cleanExit
+                case refused(String)
+                case stillBurning
+                case forceTerminate
+            }
+            let outcome = await Task.detached { () -> QuitOutcome in
+                if let data = try? UnixSocketRPC.send(
                     socketPath: sock,
                     command: ["cmd": "shutdown"],
                     timeoutSecs: 600
-                )) != nil
+                ) {
+                    if let resp = try? JSONDecoder().decode(DaemonStatus.self, from: data), !resp.ok {
+                        return .refused(resp.error ?? "当前有拷贝或刻录正在进行，暂无法退出")
+                    }
+                    return .cleanExit
+                }
+                // RPC timed out or disconnected: probe status before ever calling terminate()
+                // so an active DVD burn or shutdown flush is NEVER killed mid-laser!
+                if let stData = try? UnixSocketRPC.send(
+                    socketPath: sock,
+                    command: ["cmd": "status"],
+                    timeoutSecs: 5
+                ), let st = try? JSONDecoder().decode(DaemonStatus.self, from: stData),
+                   (st.shuttingDown == true || st.active?.isSyncing == true) {
+                    return .stillBurning
+                }
+                return .forceTerminate
             }.value
-            // Only send SIGTERM if the daemon failed to respond to graceful shutdown;
-            // when shutdown succeeded, the daemon has already flushed & exited cleanly!
-            if !cleanShutdown {
+
+            switch outcome {
+            case .cleanExit:
+                NSApplication.shared.terminate(nil)
+            case .forceTerminate:
                 proc?.terminate()
+                NSApplication.shared.terminate(nil)
+            case .refused(let msg):
+                self.didSendShutdown = false
+                self.isBusy = false
+                self.busyLabel = ""
+                self.errorBanner = msg
+                self.startPolling()
+            case .stillBurning:
+                self.didSendShutdown = false
+                self.isBusy = false
+                self.busyLabel = ""
+                self.errorBanner = "后台光盘刻录仍在进行中，为防报废光盘已取消强制退出，请等待刻录完成后再试。"
+                self.startPolling()
             }
-            NSApplication.shared.terminate(nil)
         }
     }
 

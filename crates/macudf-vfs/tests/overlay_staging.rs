@@ -580,7 +580,13 @@ fn persistent_staging_journal_recovers_after_simulated_crash() {
     assert_eq!(ov2.read(ex_ino, 0, 100).unwrap(), b"updated text");
     assert!(ov2.resolve_path_ino("/obsolete.txt").is_err());
 
-    // Now sync recovered changes to optical disc and verify cold!
+    // Recovered changes must be explicitly confirmed before prepare_sync/sync_to_disc will burn!
+    assert!(ov2.is_awaiting_recovery_confirm());
+    assert!(matches!(ov2.sync_to_disc(), Err(VfsError::InvalidInput(_))));
+
+    // Now confirm and sync recovered changes to optical disc and verify cold!
+    ov2.confirm_recovered_pending();
+    assert!(!ov2.is_awaiting_recovery_confirm());
     ov2.sync_to_disc().unwrap();
     assert!(!ov2.pending_summary().is_dirty());
 
@@ -625,6 +631,8 @@ fn journal_v2_handles_delete_recreate_swap_rename_cross_disc_and_vat_mismatch() 
         );
         let ino = ov2.resolve_path_ino("/a.txt").unwrap();
         assert_eq!(ov2.read(ino, 0, 100).unwrap(), b"NEW CONTENT");
+        assert!(ov2.is_awaiting_recovery_confirm());
+        ov2.confirm_recovered_pending();
         ov2.sync_to_disc().unwrap();
         let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
         assert_eq!(cold.read_file("/a.txt").unwrap(), b"NEW CONTENT");
@@ -650,6 +658,7 @@ fn journal_v2_handles_delete_recreate_swap_rename_cross_disc_and_vat_mismatch() 
         let b = ov2.resolve_path_ino("/b").unwrap();
         assert_eq!(ov2.read(a, 0, 10).unwrap(), b"BBB");
         assert_eq!(ov2.read(b, 0, 10).unwrap(), b"AAA");
+        ov2.confirm_recovered_pending();
         ov2.sync_to_disc().unwrap();
         let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
         assert_eq!(cold.read_file("/a").unwrap(), b"BBB");
@@ -1023,6 +1032,7 @@ fn fuzz_crash_journal_recovery_and_post_recovery_burn() {
 
         // Also verify burning the recovered tree produces exact cold UDF output!
         if seed % 5 == 0 {
+            ov2.confirm_recovered_pending();
             ov2.sync_to_disc().unwrap();
             let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
             assert_eq!(
@@ -1062,5 +1072,256 @@ fn bulk_persistent_staging_avoids_quadratic_journal_rewrites() {
     let ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
     assert_eq!(ov2.pending_summary().added_files.len(), N);
     drop(ov2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn interrupted_burn_readonly_reopen_keeps_staging_and_supports_export_and_vat_repair() {
+    use macudf_mmc::OpticalDevice;
+
+    let root = std::env::temp_dir().join(format!("macudf-v042-ro-keep-{}", std::process::id()));
+    let export_dir =
+        std::env::temp_dir().join(format!("macudf-v042-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&export_dir);
+
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 16_384);
+    let mut vol = UdfVolume::format_blank(dev, "RO_KEEP").unwrap();
+    vol.write_file("/old.txt", b"old".to_vec()).unwrap();
+
+    let payload = vec![5u8; 250_000];
+    let mut dev = {
+        let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+        let vdir = ov.mkdir(ROOT_INO, "video").unwrap();
+        let f = ov.create(vdir.ino, "moved_from_mac.mov").unwrap();
+        ov.write(f.ino, 0, &payload).unwrap();
+        ov.into_volume().into_device() // crash with persisted journal
+    };
+
+    // Simulate interrupted burn: 250 payload sectors written, no trailing VAT
+    let nwa = dev.nwa();
+    dev.write_sectors(nwa, &vec![5u8; 250 * 2048]).unwrap();
+
+    // 1. Reopen read-only: MUST preserve staging directory even after Drop (user ejects)!
+    let (dev_after_ro, sd) = {
+        let vol2 = UdfVolume::open(dev).unwrap();
+        let ov2 = OverlayFs::open_persistent(vol2, &root).unwrap();
+        assert!(ov2.is_read_only());
+        assert_eq!(ov2.recovered_pending_count(), 0);
+        assert_eq!(ov2.preserved_staging_count(), 1);
+        assert!(ov2.can_repair_interrupted_burn());
+
+        // Export unburned staged file with original path & filename while still read-only!
+        let exported = ov2.export_staging_files(&export_dir).unwrap();
+        assert_eq!(exported, 1);
+        assert_eq!(
+            std::fs::read(export_dir.join("video/moved_from_mac.mov")).unwrap(),
+            payload
+        );
+
+        let sd = ov2.staging_dir().to_path_buf();
+        (ov2.into_volume().into_device(), sd)
+    };
+    assert!(
+        sd.join("pending_manifest.tsv").exists(),
+        "read-only Drop MUST NEVER delete unconsumed staging journal or files"
+    );
+
+    // 2. Reopen again and repair VAT at NWA -> unlocks RW, recovers preserved journal (no auto-burn),
+    //    and allows committing the recovered file cleanly!
+    let vol3 = UdfVolume::open(dev_after_ro).unwrap();
+    let mut ov3 = OverlayFs::open_persistent(vol3, &root).unwrap();
+    assert!(ov3.is_read_only());
+    ov3.repair_interrupted_burn_and_unlock().unwrap();
+    assert!(!ov3.is_read_only());
+    assert!(!ov3.can_repair_interrupted_burn());
+    assert!(ov3.recovered_pending_count() >= 1);
+    assert!(
+        ov3.last_write_instant().is_none(),
+        "recovered changes after VAT repair must wait for explicit user confirmation"
+    );
+    assert!(
+        ov3.is_awaiting_recovery_confirm(),
+        "recovered changes after VAT repair must hard-block sync until explicitly confirmed"
+    );
+    assert!(matches!(ov3.sync_to_disc(), Err(VfsError::InvalidInput(_))));
+    let mov_ino = ov3.resolve_path_ino("/video/moved_from_mac.mov").unwrap();
+    assert_eq!(ov3.read(mov_ino, 0, payload.len()).unwrap(), payload);
+
+    // Commit recovered file onto the repaired disc and verify cold fast-path open!
+    ov3.confirm_recovered_pending();
+    ov3.sync_to_disc().unwrap();
+    let mut cold = UdfVolume::open(ov3.into_volume().into_device()).unwrap();
+    assert!(!cold.info().unwrap().recovered_from_interrupted_burn);
+    assert_eq!(cold.read_file("/old.txt").unwrap(), b"old");
+    assert_eq!(
+        cold.read_file("/video/moved_from_mac.mov").unwrap(),
+        payload
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn fingerprint_same_second_distinct_and_reopen_stable_and_discard_cleans_staging() {
+    let d1 = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+    let d2 = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 16_384);
+    let v1 = UdfVolume::format_blank(d1, "MACUDF_DISC").unwrap();
+    let v2 = UdfVolume::format_blank(d2, "MACUDF_DISC").unwrap();
+    let fp1 = v1.volume_fingerprint();
+    let fp2 = v2.volume_fingerprint();
+    assert_ne!(fp1, fp2);
+    let v1_reopen = UdfVolume::open(v1.into_device()).unwrap();
+    assert_eq!(v1_reopen.volume_fingerprint(), fp1);
+
+    // Verify discard_pending_and_preserved cleans overlay & staging files
+    let root = std::env::temp_dir().join(format!("macudf-v042-discard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev = {
+        let mut ov = OverlayFs::open_persistent(v1_reopen, &root).unwrap();
+        let f = ov.create(ROOT_INO, "discard_me.txt").unwrap();
+        ov.write(f.ino, 0, b"temp").unwrap();
+        ov.into_volume().into_device()
+    };
+    let sd;
+    {
+        let mut ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
+        sd = ov2.staging_dir().to_path_buf();
+        assert_eq!(ov2.recovered_pending_count(), 1);
+        ov2.discard_pending_and_preserved().unwrap();
+        assert_eq!(ov2.recovered_pending_count(), 0);
+        assert!(!ov2.pending_summary().is_dirty());
+        assert!(ov2.resolve_path_ino("/discard_me.txt").is_err());
+    }
+    assert!(!sd.exists(), "after explicit discard, Drop removes empty staging_dir");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cow_fork_leaves_zero_orphan_stage_files_after_clean_sync() {
+    let root = std::env::temp_dir().join(format!("macudf-v042-cow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::DvdR { ecc_pad: true }, 60_000);
+    let vol = UdfVolume::format_blank(dev, "COW_G").unwrap();
+    let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+    let f = ov.create(ROOT_INO, "video.mov").unwrap();
+    ov.write(f.ino, 0, &vec![1u8; 3_000_000]).unwrap();
+
+    // Fork a new stage file while batch 1 is in flight!
+    let p = ov.prepare_sync().unwrap().unwrap();
+    ov.write(f.ino, 0, b"edited during burn").unwrap();
+    let done = p.execute();
+    ov.finish_sync(done).unwrap();
+
+    // Flush batch 2 cleanly
+    ov.sync_to_disc().unwrap();
+    assert!(!ov.pending_summary().is_dirty());
+
+    let sd = ov.staging_dir().to_path_buf();
+    let remaining: Vec<String> = std::fs::read_dir(&sd)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "CoW fork must not leave orphan stage files after clean sync (found {remaining:?})"
+    );
+    drop(ov);
+    assert!(
+        !sd.exists(),
+        "clean eject after CoW fork must remove now-empty staging_dir"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mismatch_preserved_stage_file_is_never_overwritten_and_scoped_discard_protects_new_edits() {
+    let root = std::env::temp_dir().join(format!("macudf-v042-mismatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: true }, 30_000);
+    let mut vol = UdfVolume::format_blank(dev, "MISMATCH_H").unwrap();
+    vol.write_file("/existing.txt", b"v1".to_vec()).unwrap();
+
+    // Session 1: stage a valuable file and crash
+    let dev = {
+        let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+        let f = ov.create(ROOT_INO, "valuable.doc").unwrap();
+        ov.write(f.ino, 0, b"PRECIOUS UNBURNED DATA").unwrap();
+        ov.into_volume().into_device()
+    };
+
+    // External modification advances VAT while preserving identical tree shape
+    let mut v = UdfVolume::open(dev).unwrap();
+    v.write_file("/existing.txt", b"v2 from windows".to_vec())
+        .unwrap();
+
+    // Session 2: mismatch preserves old staged file; creating a new file MUST NOT overwrite it!
+    let mut ov2 = OverlayFs::open_persistent(v, &root).unwrap();
+    assert!(ov2.journal_mismatch());
+    assert_eq!(ov2.preserved_staging_count(), 1);
+
+    let g = ov2.create(ROOT_INO, "new.txt").unwrap();
+    ov2.write(g.ino, 0, b"new session data").unwrap();
+
+    let sd = ov2.staging_dir().to_path_buf();
+    let precious_intact = std::fs::read_dir(&sd)
+        .unwrap()
+        .flatten()
+        .any(|e| std::fs::read(e.path()).map(|d| d == b"PRECIOUS UNBURNED DATA").unwrap_or(false));
+    assert!(
+        precious_intact,
+        "preserved staged file must never be overwritten by a new session's staging file"
+    );
+
+    // Scoped `discard_preserved_archives` removes ONLY the old mismatch archive, leaving `new.txt` intact!
+    ov2.discard_preserved_archives().unwrap();
+    assert!(!ov2.journal_mismatch());
+    assert_eq!(ov2.preserved_staging_count(), 0);
+    assert_eq!(ov2.read(g.ino, 0, 100).unwrap(), b"new session data");
+
+    ov2.sync_to_disc().unwrap();
+    let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
+    assert_eq!(cold.read_file("/new.txt").unwrap(), b"new session data");
+    assert_eq!(cold.read_file("/existing.txt").unwrap(), b"v2 from windows");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn recovery_confirm_blocks_even_after_new_write_and_discard_refuses_when_session_mutated() {
+    let root = std::env::temp_dir().join(format!("macudf-v042-confirm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dev = MockOpticalDevice::new_memory(MockMediaKind::CdR { linking_gap: false }, 16_384);
+    let vol = UdfVolume::format_blank(dev, "CONFIRM_BARRIER").unwrap();
+
+    let dev = {
+        let mut ov = OverlayFs::open_persistent(vol, &root).unwrap();
+        let f = ov.create(ROOT_INO, "recovered.txt").unwrap();
+        ov.write(f.ino, 0, b"from crash").unwrap();
+        ov.into_volume().into_device()
+    };
+
+    let mut ov2 = OverlayFs::open_persistent(UdfVolume::open(dev).unwrap(), &root).unwrap();
+    assert!(ov2.is_awaiting_recovery_confirm());
+
+    // Writing a brand new file in this session MUST NOT lift the recovery confirmation barrier!
+    let n = ov2.create(ROOT_INO, "brand_new.txt").unwrap();
+    ov2.write(n.ino, 0, b"brand new").unwrap();
+    assert!(ov2.is_awaiting_recovery_confirm());
+    assert!(matches!(ov2.sync_to_disc(), Err(VfsError::InvalidInput(_))));
+
+    // And `discard_pending_and_preserved` MUST refuse so `brand_new.txt` cannot be accidentally wiped!
+    assert!(matches!(
+        ov2.discard_pending_and_preserved(),
+        Err(VfsError::InvalidInput(_))
+    ));
+
+    // Once confirmed, sync commits both cleanly
+    ov2.confirm_recovered_pending();
+    ov2.sync_to_disc().unwrap();
+    let mut cold = UdfVolume::open(ov2.into_volume().into_device()).unwrap();
+    assert_eq!(cold.read_file("/recovered.txt").unwrap(), b"from crash");
+    assert_eq!(cold.read_file("/brand_new.txt").unwrap(), b"brand new");
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -717,10 +717,14 @@ struct MountedDiscSection: View {
                     }
 
                     Button {
-                        controller.syncNow()
+                        controller.syncNow(confirmRecovery: active.awaitingRecoveryConfirm == true)
                     } label: {
                         Label(
-                            active.dirtyCount > 0 ? "立即合并刻录同步（\(active.dirtyCount) 项）" : "当前无需同步",
+                            active.dirtyCount > 0
+                                ? (active.awaitingRecoveryConfirm == true
+                                    ? "确认恢复并立即刻录（\(active.dirtyCount) 项）"
+                                    : "立即合并刻录同步（\(active.dirtyCount) 项）")
+                                : "当前无需同步",
                             systemImage: active.dirtyCount > 0 ? "arrow.up.circle.fill" : "checkmark.circle"
                         )
                         .frame(maxWidth: .infinity)
@@ -728,6 +732,117 @@ struct MountedDiscSection: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.regular)
                     .disabled(active.dirtyCount == 0 || controller.isBusy || active.isSyncing)
+
+                    if active.autoSyncPaused == true {
+                        Text("自动同步因连续失败已暂停，请检查光盘状态后手动同步或强制卸载。")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+
+            if (active.preservedStagingCount ?? 0) > 0 || active.journalMismatch == true || active.canRepairVat == true {
+                let preservedCount = active.preservedStagingCount ?? 0
+                CardContainer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "externaldrive.badge.exclamationmark")
+                                .foregroundStyle(.orange)
+                            Text(
+                                active.canRepairVat == true
+                                    ? "检测到上次刻录中断（已只读保护）"
+                                    : "已安全保留 \(preservedCount) 个未刻录暂存文件"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        }
+                        Text(
+                            active.canRepairVat == true
+                                ? "已回滚至上一个完整 VAT 快照。可先导出未刻录文件，或确认后「补写 VAT 恢复可写」继续向此光盘追加。"
+                                : "上次残留暂存文件已安全保留在本机（弹出光盘也不会被删除），建议先导出到本地文件夹确认。"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 6) {
+                            if preservedCount > 0 || active.journalMismatch == true {
+                                Button {
+                                    controller.exportStagingToFolder()
+                                } label: {
+                                    Label("导出未刻录文件…", systemImage: "square.and.arrow.up")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(controller.isBusy)
+                            }
+                            if active.canRepairVat == true {
+                                Button {
+                                    controller.repairVatAndUnlock()
+                                } label: {
+                                    Label("补写 VAT 恢复可写", systemImage: "wrench.and.screwdriver")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(controller.isBusy)
+                            }
+                            if preservedCount > 0 || active.journalMismatch == true {
+                                Button("清理历史暂存") {
+                                    controller.discardRecoveredStaging(scope: "preserved")
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .disabled(controller.isBusy)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (active.recoveredPendingCount ?? 0) > 0 {
+                let recCount = active.recoveredPendingCount ?? 0
+                CardContainer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .foregroundStyle(.orange)
+                            Text("已从上次中断会话恢复 \(recCount) 项待刻录变更")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        Text("已锁定自动刻录，必须由您显式确认后才会写入光盘。可先导出备份，或确认后点击刻录/放弃。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 6) {
+                            Button {
+                                controller.syncNow(confirmRecovery: true)
+                            } label: {
+                                Label("确认并立即刻录", systemImage: "checkmark.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(controller.isBusy || active.isSyncing)
+
+                            Button {
+                                controller.exportStagingToFolder()
+                            } label: {
+                                Label("导出备份…", systemImage: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(controller.isBusy)
+
+                            Button("放弃恢复") {
+                                controller.discardRecoveredStaging(scope: "recovered")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .disabled(controller.isBusy)
+                        }
+                    }
                 }
             }
 

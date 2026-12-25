@@ -260,6 +260,46 @@ fn nfs3_rejects_oversized_multifragment_rpc_and_unknown_mount_proc() {
         let _ = rpc_call(&mut stream, 77, 100_003, 0, &[]);
     }
 
+    // 4. Invalid RPC version (rpc_ver != 2) returns MSG_DENIED(1) + RPC_MISMATCH(0)
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut msg = Vec::new();
+        xdr_u32(&mut msg, 88); // xid
+        xdr_u32(&mut msg, 0); // CALL
+        xdr_u32(&mut msg, 99); // bad RPC version
+        xdr_u32(&mut msg, 100_003);
+        xdr_u32(&mut msg, 3);
+        xdr_u32(&mut msg, 0);
+        for _ in 0..4 {
+            xdr_u32(&mut msg, 0);
+        }
+        let hdr = 0x8000_0000u32 | (msg.len() as u32);
+        stream.write_all(&hdr.to_be_bytes()).unwrap();
+        stream.write_all(&msg).unwrap();
+        stream.flush().unwrap();
+
+        let mut rhdr = [0u8; 4];
+        stream.read_exact(&mut rhdr).unwrap();
+        let rlen = (u32::from_be_bytes(rhdr) & 0x7FFF_FFFF) as usize;
+        let mut reply = vec![0u8; rlen];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(u32::from_be_bytes(reply[0..4].try_into().unwrap()), 88);
+        assert_eq!(u32::from_be_bytes(reply[8..12].try_into().unwrap()), 1); // MSG_DENIED
+        assert_eq!(u32::from_be_bytes(reply[12..16].try_into().unwrap()), 0); // RPC_MISMATCH
+    }
+
+    // 5. Header-only 7 MiB claim followed by immediate EOF drops cleanly without pre-alloc OOM
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let hdr = 0x8000_0000u32 | (7 * 1024 * 1024u32);
+        stream.write_all(&hdr.to_be_bytes()).unwrap();
+        stream.flush().unwrap();
+    }
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = rpc_call(&mut stream, 89, 100_003, 0, &[]);
+    }
+
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }

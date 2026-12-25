@@ -242,6 +242,83 @@ pub struct CompletedSync<D: OpticalDevice> {
     inflight_files: Vec<PathBuf>,
 }
 
+/// Self-contained lock-free VAT repair job prepared under lock and executed WITHOUT holding `Mutex<OverlayFs>`.
+pub struct PreparedVatRepair<D: OpticalDevice> {
+    volume: UdfVolume<D>,
+    pre_repair_vat: Option<u32>,
+}
+
+impl<D: OpticalDevice> PreparedVatRepair<D> {
+    pub fn execute(mut self) -> CompletedVatRepair<D> {
+        let mut panicked = false;
+        let res = match catch_unwind(AssertUnwindSafe(|| {
+            self.volume.repair_vat_at_nwa().map_err(VfsError::from)
+        })) {
+            Ok(r) => r,
+            Err(_) => {
+                panicked = true;
+                Err(VfsError::InvalidInput(
+                    "Internal VAT repair panic recovered; volume remains read-only and staged files preserved"
+                        .into(),
+                ))
+            }
+        };
+        CompletedVatRepair {
+            volume: self.volume,
+            pre_repair_vat: self.pre_repair_vat,
+            result: res,
+            panicked,
+        }
+    }
+}
+
+pub struct CompletedVatRepair<D: OpticalDevice> {
+    volume: UdfVolume<D>,
+    pre_repair_vat: Option<u32>,
+    result: Result<VolumeInfo>,
+    panicked: bool,
+}
+
+fn random_session_tag() -> String {
+    let mut buf = [0u8; 4];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return format!("{:08x}", u32::from_le_bytes(buf));
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mixed = (nanos as u32) ^ (std::process::id().rotate_left(7)) ^ (seq as u32);
+    format!("{mixed:08x}")
+}
+
+/// Execute a previously snapshotted staging export plan WITHOUT holding `Mutex<OverlayFs>`.
+/// Uses `create_new(true)` so existing files or dangling symlinks in `dest_dir` are never clobbered.
+pub fn execute_staging_export(plan: &[(PathBuf, Vec<String>)], dest_dir: &Path) -> Result<usize> {
+    fs::create_dir_all(dest_dir)?;
+    let mut exported = 0usize;
+    for (src, rel_parts) in plan {
+        if !src.is_file() || rel_parts.is_empty() {
+            continue;
+        }
+        let target = make_unique_export_path(dest_dir, rel_parts);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut src_file = File::open(src)?;
+        let mut dst_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)?;
+        std::io::copy(&mut src_file, &mut dst_file)?;
+        exported += 1;
+    }
+    Ok(exported)
+}
+
 fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -319,6 +396,80 @@ fn unescape_tsv(s: &str) -> String {
     out
 }
 
+fn staging_dir_has_unconsumed_files(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if (name.starts_with("pending_manifest") && name.ends_with(".tsv"))
+                || (name.starts_with("stage_") && name.ends_with(".bin"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn count_staged_files_in_manifests(staging_dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(staging_dir) else {
+        return 0;
+    };
+    let mut staged_set: HashSet<String> = HashSet::new();
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if name.starts_with("pending_manifest") && name.ends_with(".tsv") {
+            if let Ok(content) = fs::read_to_string(entry.path()) {
+                for line in content.lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() >= 8 && parts[0] == "N" && parts[3] == "F" && parts[7] != "-" {
+                        let f = unescape_tsv(parts[7]);
+                        if !f.is_empty()
+                            && !f.contains('/')
+                            && !f.contains('\\')
+                            && staging_dir.join(&f).is_file()
+                        {
+                            staged_set.insert(f);
+                        }
+                    }
+                }
+            }
+        } else if name.starts_with("stage_") && name.ends_with(".bin") && entry.path().is_file() {
+            staged_set.insert(name);
+        }
+    }
+    staged_set.len()
+}
+
+fn make_unique_export_path(dest_dir: &Path, rel_parts: &[String]) -> PathBuf {
+    let mut dir = dest_dir.to_path_buf();
+    for part in &rel_parts[..rel_parts.len().saturating_sub(1)] {
+        dir.push(part);
+    }
+    let file_name = rel_parts
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "recovered_file".into());
+    let candidate = dir.join(&file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (file_name, String::new()),
+    };
+    for idx in 2..=9999 {
+        let alt = dir.join(format!("{stem}_{idx}{ext}"));
+        if !alt.exists() {
+            return alt;
+        }
+    }
+    dir.join(format!("{stem}_{}{ext}", now_unix_secs()))
+}
+
 /// Overlay POSIX virtual filesystem over `UdfVolume<D>`:
 /// - Range reads through a bounded 32 MiB LRU chunk cache (no whole-file RAM / `$TMPDIR` spikes)
 /// - Instant local writes / renames / deletes staged in local files with persistent journal recovery
@@ -332,12 +483,18 @@ pub struct OverlayFs<D: OpticalDevice> {
     draining: bool,
     drain_write_rejected: bool,
     open_write_handles: u32,
+    last_write_open_at: Option<Instant>,
     sync_in_flight: bool,
     sync_gen: u64,
+    session_tag: String,
     staging_dir: PathBuf,
     persistent_staging: bool,
     journal_dirty: bool,
     journal_mismatch: bool,
+    preserve_staging_on_drop: bool,
+    preserved_staging_count: usize,
+    awaiting_recovery_confirm: bool,
+    current_session_mutated: bool,
     last_journal_flush: Option<Instant>,
     recovered_pending_count: usize,
     next_ino: u64,
@@ -359,13 +516,16 @@ impl<D: OpticalDevice> Drop for OverlayFs<D> {
                 "[macudf-vfs] WARNING: preserving uncommitted staging directory at {}",
                 self.staging_dir.display()
             );
-        } else if !self.journal_mismatch {
-            let _ = fs::remove_dir_all(&self.staging_dir);
-        } else {
+        } else if self.journal_mismatch
+            || self.preserve_staging_on_drop
+            || staging_dir_has_unconsumed_files(&self.staging_dir)
+        {
             eprintln!(
-                "[macudf-vfs] WARNING: preserving mismatched staging directory at {}",
+                "[macudf-vfs] WARNING: preserving unconsumed staging directory at {}",
                 self.staging_dir.display()
             );
+        } else {
+            let _ = fs::remove_dir_all(&self.staging_dir);
         }
     }
 }
@@ -417,12 +577,18 @@ impl<D: OpticalDevice> OverlayFs<D> {
             draining: false,
             drain_write_rejected: false,
             open_write_handles: 0,
+            last_write_open_at: None,
             sync_in_flight: false,
             sync_gen: 0,
+            session_tag: random_session_tag(),
             staging_dir,
             persistent_staging,
             journal_dirty: false,
             journal_mismatch: false,
+            preserve_staging_on_drop: false,
+            preserved_staging_count: 0,
+            awaiting_recovery_confirm: false,
+            current_session_mutated: false,
             last_journal_flush: None,
             recovered_pending_count: 0,
             next_ino: ROOT_INO + 1,
@@ -460,8 +626,25 @@ impl<D: OpticalDevice> OverlayFs<D> {
         fs_obj.load_disc_tree(ROOT_INO, root_v_lbn, root_v_lbn, "/")?;
         fs_obj.inject_ephemeral_file(ROOT_INO, ".metadata_never_index", Vec::new());
 
-        if persistent_staging && !read_only {
-            fs_obj.recover_from_journal();
+        // Always advance stage file sequence beyond any existing files in staging_dir
+        // (even on read-only or mismatched opens!) so new files can NEVER collide with preserved files.
+        fs_obj.advance_stage_seq_past_existing();
+
+        if persistent_staging {
+            if read_only {
+                if staging_dir_has_unconsumed_files(&fs_obj.staging_dir) {
+                    fs_obj.preserve_staging_on_drop = true;
+                    fs_obj.preserved_staging_count =
+                        count_staged_files_in_manifests(&fs_obj.staging_dir);
+                }
+            } else {
+                fs_obj.recover_from_journal();
+                if fs_obj.journal_mismatch {
+                    fs_obj.preserve_staging_on_drop = true;
+                    fs_obj.preserved_staging_count =
+                        count_staged_files_in_manifests(&fs_obj.staging_dir);
+                }
+            }
         }
 
         Ok(fs_obj)
@@ -485,6 +668,304 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
     pub fn journal_mismatch(&self) -> bool {
         self.journal_mismatch
+    }
+
+    pub fn preserved_staging_count(&self) -> usize {
+        self.preserved_staging_count
+    }
+
+    /// True while recovered pending changes from a prior crash have not yet been explicitly
+    /// confirmed by the user (`prepare_sync` refuses to burn until confirmed!).
+    pub fn is_awaiting_recovery_confirm(&self) -> bool {
+        self.awaiting_recovery_confirm
+    }
+
+    /// Explicitly confirm burning recovered pending changes from a prior interrupted session.
+    pub fn confirm_recovered_pending(&mut self) {
+        self.awaiting_recovery_confirm = false;
+    }
+
+    /// True if this deep-recovered disc can be repaired by appending a fresh VAT at NWA
+    /// (undamaged, non-finalized UDF 2.01 VAT track).
+    pub fn can_repair_interrupted_burn(&self) -> bool {
+        self.vol_info.recovered_from_interrupted_burn
+            && !self.vol_info.closed
+            && self.vol_info.is_vat
+            && self.vol_info.udf_revision >= 0x0200
+    }
+
+    /// Phase 1 of lock-free VAT repair: take `UdfVolume` out under lock so SCSI writes run lock-free.
+    pub fn prepare_repair_vat(&mut self) -> Result<PreparedVatRepair<D>> {
+        if self.sync_in_flight || self.draining || self.volume.is_none() {
+            return Err(VfsError::Busy);
+        }
+        if !self.can_repair_interrupted_burn() {
+            return Err(VfsError::ReadOnly);
+        }
+        let pre_repair_vat = self.vol_info.vat_icb_lba;
+        let volume = self.volume.take().expect("volume checked Some");
+        self.sync_in_flight = true;
+        Ok(PreparedVatRepair {
+            volume,
+            pre_repair_vat,
+        })
+    }
+
+    /// Phase 3 of lock-free VAT repair: restore `UdfVolume`, unlock RW, and recover matching journal.
+    pub fn finish_repair_vat(&mut self, completed: CompletedVatRepair<D>) -> Result<VolumeInfo> {
+        self.volume = Some(completed.volume);
+        self.sync_in_flight = false;
+        if completed.panicked {
+            self.read_only = true;
+            self.preserve_staging_on_drop = true;
+            return Err(completed.result.unwrap_err());
+        }
+        let new_info = completed.result?;
+        self.vol_info = new_info.clone();
+        self.read_only = false;
+
+        if self.persistent_staging && self.staging_dir.join(JOURNAL_FILENAME).exists() {
+            self.recover_from_journal_with_expected_vat(completed.pre_repair_vat);
+            if self.pending_summary().is_dirty() {
+                let _ = self.persist_journal();
+            }
+            if !self.journal_mismatch {
+                self.preserve_staging_on_drop = false;
+                self.preserved_staging_count = 0;
+            }
+        }
+        Ok(new_info)
+    }
+
+    /// Synchronous convenience wrapper for 3-phase VAT repair.
+    pub fn repair_interrupted_burn_and_unlock(&mut self) -> Result<VolumeInfo> {
+        let prepared = self.prepare_repair_vat()?;
+        let completed = prepared.execute();
+        self.finish_repair_vat(completed)
+    }
+
+    /// Snapshot all currently staged live files plus any preserved/archived manifest files
+    /// so copying can run completely OUTSIDE `Mutex<OverlayFs>` (preventing self-deadlock!).
+    pub fn plan_staging_export(&self) -> Vec<(PathBuf, Vec<String>)> {
+        let mut plan: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut seen_stage_files: HashSet<String> = HashSet::new();
+
+        // 1. Live staged files from current in-memory overlay (exact live paths)
+        let mut live_items: Vec<(String, PathBuf)> = Vec::new();
+        self.visit_live_nodes(ROOT_INO, &mut |n| {
+            if n.ino == ROOT_INO || n.kind != VFileType::RegularFile {
+                return;
+            }
+            if let (Some(full_p), Some(FileBacking::StagedFile(sp))) =
+                (self.full_path(n.ino), n.backing.as_ref())
+            {
+                if sp.is_file() {
+                    live_items.push((full_p, sp.clone()));
+                }
+            }
+        });
+        for (full_p, sp) in live_items {
+            let parts: Vec<String> = full_p
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .map(|s| s.to_string())
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            if let Some(fname) = sp.file_name().and_then(|f| f.to_str()) {
+                seen_stage_files.insert(fname.to_string());
+            }
+            plan.push((sp, parts));
+        }
+
+        // 2. Unconsumed / archived manifest entries (e.g. read-only or mismatched journals)
+        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
+            let mut manifests: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|f| f.to_str())
+                        .is_some_and(|n| n.starts_with("pending_manifest") && n.ends_with(".tsv"))
+                })
+                .collect();
+            manifests.sort();
+
+            for mpath in manifests {
+                let Ok(content) = fs::read_to_string(&mpath) else {
+                    continue;
+                };
+                let mut parents: HashMap<u64, (u64, String)> = HashMap::new();
+                let mut file_entries: Vec<(u64, String)> = Vec::new();
+                for line in content.lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() < 8 || parts[0] != "N" {
+                        continue;
+                    }
+                    let (Ok(ino), Ok(parent)) = (parts[1].parse::<u64>(), parts[2].parse::<u64>())
+                    else {
+                        continue;
+                    };
+                    let name = unescape_tsv(parts[6]);
+                    if name.is_empty()
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name == "."
+                        || name == ".."
+                    {
+                        continue;
+                    }
+                    parents.insert(ino, (parent, name));
+                    if parts[3] == "F" && parts[7] != "-" {
+                        let sf = unescape_tsv(parts[7]);
+                        if !sf.is_empty() && !sf.contains('/') && !sf.contains('\\') {
+                            file_entries.push((ino, sf));
+                        }
+                    }
+                }
+                for (ino, sf) in file_entries {
+                    if seen_stage_files.contains(&sf) {
+                        continue;
+                    }
+                    let src = self.staging_dir.join(&sf);
+                    if !src.is_file() {
+                        continue;
+                    }
+                    let mut rel_parts = Vec::new();
+                    let mut cur = ino;
+                    for _ in 0..256 {
+                        if cur == ROOT_INO {
+                            break;
+                        }
+                        let Some((p, nm)) = parents.get(&cur) else {
+                            break;
+                        };
+                        rel_parts.push(nm.clone());
+                        cur = *p;
+                    }
+                    rel_parts.reverse();
+                    if rel_parts.is_empty() {
+                        rel_parts.push(sf.clone());
+                    }
+                    seen_stage_files.insert(sf);
+                    plan.push((src, rel_parts));
+                }
+            }
+        }
+
+        // 3. Remaining unmapped `stage_*.bin` files not listed in any manifest
+        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
+            for entry in rd.flatten() {
+                let Some(fname) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if fname.starts_with("stage_")
+                    && fname.ends_with(".bin")
+                    && !seen_stage_files.contains(&fname)
+                    && entry.path().is_file()
+                {
+                    seen_stage_files.insert(fname.clone());
+                    plan.push((entry.path(), vec!["_unmapped_staged".into(), fname]));
+                }
+            }
+        }
+
+        plan
+    }
+
+    /// Convenience synchronous wrapper exporting all staged files to `dest_dir`.
+    pub fn export_staging_files(&self, dest_dir: &Path) -> Result<usize> {
+        let plan = self.plan_staging_export();
+        execute_staging_export(&plan, dest_dir)
+    }
+
+    /// Discard ONLY preserved/archived old staging files (mismatched or read-only manifests and
+    /// unreferenced `stage_*.bin` files) WITHOUT touching any live mutations made in this session!
+    pub fn discard_preserved_archives(&mut self) -> Result<usize> {
+        if self.sync_in_flight || self.draining {
+            return Err(VfsError::Busy);
+        }
+        let mut live_stage_fnames: HashSet<String> = HashSet::new();
+        for n in self.nodes.values() {
+            if let Some(FileBacking::StagedFile(sp)) = n.backing.as_ref() {
+                if let Some(fname) = sp.file_name().and_then(|f| f.to_str()) {
+                    live_stage_fnames.insert(fname.to_string());
+                }
+            }
+        }
+        let mut removed = 0usize;
+        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
+            for entry in rd.flatten() {
+                let Some(fname) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                let is_archived_manifest = fname.starts_with("pending_manifest.mismatch.")
+                    && fname.ends_with(".tsv")
+                    || (self.read_only && fname == JOURNAL_FILENAME);
+                let is_unreferenced_stage = fname.starts_with("stage_")
+                    && fname.ends_with(".bin")
+                    && !live_stage_fnames.contains(&fname);
+                if is_archived_manifest || is_unreferenced_stage {
+                    if fs::remove_file(entry.path()).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        self.preserved_staging_count = 0;
+        self.journal_mismatch = false;
+        self.preserve_staging_on_drop = false;
+        Ok(removed)
+    }
+
+    /// Discard recovered pending changes (reloading clean committed disc tree).
+    /// Refuses if the user already made new edits in the current session so new work is NEVER wiped!
+    pub fn discard_pending_and_preserved(&mut self) -> Result<()> {
+        if self.sync_in_flight || self.draining {
+            return Err(VfsError::Busy);
+        }
+        if self.recovered_pending_count == 0 {
+            self.discard_preserved_archives()?;
+            return Ok(());
+        }
+        if self.current_session_mutated {
+            return Err(VfsError::InvalidInput(
+                "本次会话已有新写入的变更，为防误删新文件，请先导出备份后再处理".into(),
+            ));
+        }
+
+        // Safe to reload clean committed disc state since no current-session edits exist
+        self.nodes.retain(|&k, _| k == ROOT_INO);
+        if let Some(root) = self.nodes.get_mut(&ROOT_INO) {
+            root.children.clear();
+        }
+        self.committed_dirs.clear();
+        self.committed_nodes.clear();
+        self.load_disc_tree(ROOT_INO, self.root_v_lbn, self.root_v_lbn, "/")?;
+        self.inject_ephemeral_file(ROOT_INO, ".metadata_never_index", Vec::new());
+
+        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
+            for entry in rd.flatten() {
+                let Some(fname) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if (fname.starts_with("pending_manifest") && fname.ends_with(".tsv"))
+                    || (fname.starts_with("stage_") && fname.ends_with(".bin"))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        self.recovered_pending_count = 0;
+        self.awaiting_recovery_confirm = false;
+        self.preserved_staging_count = 0;
+        self.journal_mismatch = false;
+        self.preserve_staging_on_drop = false;
+        self.journal_dirty = false;
+        self.last_write_at = None;
+        Ok(())
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -511,6 +992,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
     pub fn inc_open_write_handles(&mut self) {
         self.open_write_handles = self.open_write_handles.saturating_add(1);
+        self.last_write_open_at = Some(Instant::now());
     }
 
     pub fn dec_open_write_handles(&mut self) {
@@ -521,13 +1003,25 @@ impl<D: OpticalDevice> OverlayFs<D> {
         self.open_write_handles
     }
 
-    /// True if a client currently holds an open writable handle (FUSE3) or wrote non-ephemeral
-    /// data within `quiet_window` (covers stateless NFSv3 as well as FUSE3).
+    /// True if a client wrote non-ephemeral data within `quiet_window` (covers stateless NFSv3
+    /// and FUSE3), OR holds an open FUSE3 writable handle with activity within 15s (preventing
+    /// a leaked `release` or idle editor from permanently wedging eject).
     pub fn is_actively_writing(&self, quiet_window: Duration) -> bool {
-        self.open_write_handles > 0
-            || self
-                .last_write_at
-                .is_some_and(|t| t.elapsed() < quiet_window)
+        if self
+            .last_write_at
+            .is_some_and(|t| t.elapsed() < quiet_window)
+        {
+            return true;
+        }
+        if self.open_write_handles > 0 {
+            let extended = quiet_window.max(Duration::from_secs(15));
+            let latest_activity = match (self.last_write_at, self.last_write_open_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            return latest_activity.is_some_and(|t| t.elapsed() < extended);
+        }
+        false
     }
 
     /// Flush debounced persistent staging journal if any metadata changes are pending.
@@ -608,7 +1102,56 @@ impl<D: OpticalDevice> OverlayFs<D> {
     fn alloc_stage_path(&mut self, ino: u64, prefix: &str) -> PathBuf {
         let seq = self.next_stage_file_seq;
         self.next_stage_file_seq += 1;
-        self.staging_dir.join(format!("{prefix}_{ino}_{seq}.bin"))
+        self.staging_dir
+            .join(format!("{prefix}_{}_{ino}_{seq}.bin", self.session_tag))
+    }
+
+    fn create_unique_stage_file(&mut self, ino: u64, prefix: &str) -> Result<(PathBuf, File)> {
+        for _ in 0..32 {
+            let path = self.alloc_stage_path(ino, prefix);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => return Ok((path, f)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(VfsError::InvalidInput(
+            "Unable to allocate unique staging filename".into(),
+        ))
+    }
+
+    fn copy_to_unique_stage_file(&mut self, src: &Path, ino: u64) -> Result<PathBuf> {
+        let (dst_path, mut dst_file) = self.create_unique_stage_file(ino, "stage")?;
+        let mut src_file = File::open(src)?;
+        if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+            drop(dst_file);
+            let _ = fs::remove_file(&dst_path);
+            return Err(e.into());
+        }
+        Ok(dst_path)
+    }
+
+    fn advance_stage_seq_past_existing(&mut self) {
+        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
+            let mut max_seq: u64 = 0;
+            let mut count: u64 = 0;
+            for entry in rd.flatten() {
+                count += 1;
+                if let Some(fname) = entry.file_name().to_str() {
+                    if let Some(stem) = fname.strip_suffix(".bin") {
+                        if let Some((_, tail)) = stem.rsplit_once('_') {
+                            if let Ok(seq) = tail.parse::<u64>() {
+                                max_seq = max_seq.max(seq);
+                            }
+                        }
+                    }
+                }
+            }
+            self.next_stage_file_seq = self
+                .next_stage_file_seq
+                .max(max_seq.saturating_add(100))
+                .max(count.saturating_add(100));
+        }
     }
 
     fn load_disc_tree(
@@ -787,6 +1330,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
             .join(format!("pending_manifest.mismatch.{}.tsv", now_unix_secs()));
         let _ = fs::rename(&journal_path, &backup);
         self.journal_mismatch = true;
+        self.preserve_staging_on_drop = true;
+        self.preserved_staging_count = count_staged_files_in_manifests(&self.staging_dir);
         eprintln!(
             "[macudf-vfs] WARNING: staging journal skipped ({reason}); original preserved at {}",
             backup.display()
@@ -794,6 +1339,11 @@ impl<D: OpticalDevice> OverlayFs<D> {
     }
 
     fn recover_from_journal(&mut self) {
+        let expected_vat = self.vol_info.vat_icb_lba;
+        self.recover_from_journal_with_expected_vat(expected_vat);
+    }
+
+    fn recover_from_journal_with_expected_vat(&mut self, expected_vat: Option<u32>) {
         let journal_path = self.staging_dir.join(JOURNAL_FILENAME);
         let Ok(content) = fs::read_to_string(&journal_path) else {
             return;
@@ -833,7 +1383,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
             self.archive_mismatched_journal("volume fingerprint mismatch");
             return;
         }
-        let vat_matches = match self.vol_info.vat_icb_lba {
+        let vat_matches = match expected_vat {
             Some(cur_vat) => hdr_vat == Some(cur_vat),
             None => hdr_vat.is_none() && hdr_nwa == self.vol_info.next_writable_address,
         };
@@ -1037,32 +1587,13 @@ impl<D: OpticalDevice> OverlayFs<D> {
             ino_map.insert(sn.snap_ino, ino);
         }
 
-        // Advance stage file sequence beyond all existing stage files to prevent filename collisions
-        if let Ok(rd) = fs::read_dir(&self.staging_dir) {
-            let mut max_seq: u64 = 0;
-            let mut count: u64 = 0;
-            for entry in rd.flatten() {
-                count += 1;
-                if let Some(fname) = entry.file_name().to_str() {
-                    if let Some(stem) = fname.strip_suffix(".bin") {
-                        if let Some((_, tail)) = stem.rsplit_once('_') {
-                            if let Ok(seq) = tail.parse::<u64>() {
-                                max_seq = max_seq.max(seq);
-                            }
-                        }
-                    }
-                }
-            }
-            self.next_stage_file_seq = self
-                .next_stage_file_seq
-                .max(max_seq.saturating_add(100))
-                .max(count.saturating_add(100));
-        }
+        self.advance_stage_seq_past_existing();
 
         let pending_count = self.pending_summary().change_count();
         self.recovered_pending_count = pending_count;
-        // Leave last_write_at = None so auto-sync will NOT silently burn recovered changes
-        // before the user reviews/confirms or makes a new write / explicitly ejects!
+        self.awaiting_recovery_confirm = pending_count > 0;
+        // Leave last_write_at = None AND awaiting_recovery_confirm = true so neither auto-sync
+        // nor an incidental write/eject can silently burn recovered changes without confirmation!
         self.last_write_at = None;
         self.journal_dirty = false;
         self.last_journal_flush = Some(Instant::now());
@@ -1331,12 +1862,14 @@ impl<D: OpticalDevice> OverlayFs<D> {
             match backing {
                 Some(FileBacking::StagedFile(p)) => {
                     if frozen {
-                        let new_path = self.alloc_stage_path(ino, "stage");
-                        fs::copy(&p, &new_path)?;
+                        let new_path = self.copy_to_unique_stage_file(&p, ino)?;
                         if let Some(n) = self.nodes.get_mut(&ino) {
                             n.backing = Some(FileBacking::StagedFile(new_path.clone()));
                             n.frozen_for_sync = false;
                         }
+                        // inflight hardlink keeps the old inode alive for the active burn;
+                        // remove the old stage_* entry so no orphan file lingers!
+                        let _ = fs::remove_file(&p);
                         return Ok(Some(new_path));
                     }
                     return Ok(Some(p));
@@ -1348,14 +1881,18 @@ impl<D: OpticalDevice> OverlayFs<D> {
         match backing {
             Some(FileBacking::StagedFile(p)) => {
                 if frozen {
-                    // Break hardlink with active burn snapshot by forking a new staging file!
-                    let new_path = self.alloc_stage_path(ino, "stage");
-                    fs::copy(&p, &new_path)?;
+                    // Break hardlink with active burn snapshot by forking a new unique staging file!
+                    let new_path = self.copy_to_unique_stage_file(&p, ino)?;
                     if let Some(n) = self.nodes.get_mut(&ino) {
                         n.backing = Some(FileBacking::StagedFile(new_path.clone()));
                         n.frozen_for_sync = false;
                     }
-                    self.mark_journal_dirty();
+                    // Atomically update journal to point to `new_path` BEFORE unlinking old `p`
+                    // so crash consistency holds AND zero orphan stage_*.bin files are leaked!
+                    if self.persistent_staging {
+                        let _ = self.persist_journal();
+                    }
+                    let _ = fs::remove_file(&p);
                     Ok(Some(new_path))
                 } else {
                     Ok(Some(p))
@@ -1368,16 +1905,22 @@ impl<D: OpticalDevice> OverlayFs<D> {
                     return Err(VfsError::NoSpace);
                 }
 
-                let stage_path = self.alloc_stage_path(ino, "stage");
+                let (stage_path, mut out_file) = self.create_unique_stage_file(ino, "stage")?;
                 if let Some(v_lbn) = origin_v {
-                    if target_size == 0 {
-                        File::create(&stage_path)?;
-                    } else {
-                        self.stream_on_disc_to_staged(v_lbn, cur_size, &stage_path)?;
+                    if target_size > 0 {
+                        let mut off = 0u64;
+                        while off < cur_size {
+                            let chunk_len = ((cur_size - off) as usize).min(READ_CACHE_CHUNK_BYTES);
+                            let bytes = self.read_on_disc_range(v_lbn, cur_size, off, chunk_len)?;
+                            if bytes.is_empty() {
+                                break;
+                            }
+                            out_file.write_all(&bytes)?;
+                            off += bytes.len() as u64;
+                        }
                     }
-                } else {
-                    File::create(&stage_path)?;
                 }
+                drop(out_file);
                 if let Some(node) = self.nodes.get_mut(&ino) {
                     node.backing = Some(FileBacking::StagedFile(stage_path.clone()));
                     node.content_dirty = true;
@@ -1461,6 +2004,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
             if !ephemeral {
                 self.last_write_at = Some(Instant::now());
+                self.current_session_mutated = true;
             }
             Ok(data.len())
         } else {
@@ -1508,6 +2052,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
             }
             if !ephemeral {
                 self.last_write_at = Some(Instant::now());
+                self.current_session_mutated = true;
                 self.mark_journal_dirty();
             }
             self.getattr(ino)
@@ -1563,8 +2108,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         let backing = if ephemeral {
             FileBacking::EphemeralRam(Vec::new())
         } else {
-            let stage_path = self.alloc_stage_path(ino, "stage");
-            File::create(&stage_path)?;
+            let (stage_path, _fh) = self.create_unique_stage_file(ino, "stage")?;
             FileBacking::StagedFile(stage_path)
         };
 
@@ -1594,6 +2138,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
+            self.current_session_mutated = true;
             self.mark_journal_dirty();
         }
         Ok(attr)
@@ -1651,6 +2196,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
+            self.current_session_mutated = true;
             self.mark_journal_dirty();
         }
         Ok(attr)
@@ -1684,6 +2230,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
+            self.current_session_mutated = true;
             self.mark_journal_dirty();
         }
         Ok(())
@@ -1731,6 +2278,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if !ephemeral {
             self.last_write_at = Some(Instant::now());
+            self.current_session_mutated = true;
             self.mark_journal_dirty();
         }
         Ok(())
@@ -1795,8 +2343,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
         }
         if kind == VFileType::RegularFile {
             if let Some(bytes) = ram_bytes {
-                let sp = self.alloc_stage_path(ino, "stage");
-                fs::write(&sp, &bytes)?;
+                let (sp, mut fh) = self.create_unique_stage_file(ino, "stage")?;
+                fh.write_all(&bytes)?;
                 if let Some(n) = self.nodes.get_mut(&ino) {
                     n.backing = Some(FileBacking::StagedFile(sp));
                     n.content_dirty = true;
@@ -1907,6 +2455,7 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
         if !src_ephem || !dst_ephem {
             self.last_write_at = Some(Instant::now());
+            self.current_session_mutated = true;
             self.mark_journal_dirty();
         }
         Ok(())
@@ -2020,6 +2569,12 @@ impl<D: OpticalDevice> OverlayFs<D> {
     pub fn prepare_sync(&mut self) -> Result<Option<PreparedSync<D>>> {
         if self.read_only {
             return Err(VfsError::ReadOnly);
+        }
+        if self.awaiting_recovery_confirm {
+            return Err(VfsError::InvalidInput(
+                "检测到从上次中断会话恢复的待刻录变更，请先确认刻录、导出备份或放弃恢复后再同步"
+                    .into(),
+            ));
         }
         if self.sync_in_flight || self.volume.is_none() {
             return Err(VfsError::Busy);
@@ -2259,9 +2814,11 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
         if completed.panicked {
             self.read_only = true;
+            self.preserve_staging_on_drop = true;
             if self.persistent_staging {
                 let _ = self.persist_journal();
             }
+            self.preserved_staging_count = count_staged_files_in_manifests(&self.staging_dir);
             return Err(completed.result.unwrap_err());
         }
 
@@ -2290,18 +2847,22 @@ impl<D: OpticalDevice> OverlayFs<D> {
         // Any concurrent Finder mutations made while the burn ran stay dirty for the next batch.
         let mut new_committed_nodes: HashMap<u32, (String, VFileType)> = HashMap::new();
         for &ino in &snap.live_inos {
-            let (v_lbn, uid) = outcome.identities[&ino];
-            let burned_path = snap.burned_paths[&ino].clone();
-            let kind = snap.burned_kinds[&ino];
+            let (Some(&(v_lbn, uid)), Some(burned_path), Some(&kind), Some(&burned_ver)) = (
+                outcome.identities.get(&ino),
+                snap.burned_paths.get(&ino),
+                snap.burned_kinds.get(&ino),
+                snap.burned_versions.get(&ino),
+            ) else {
+                continue;
+            };
             if ino != ROOT_INO {
                 new_committed_nodes.insert(v_lbn, (burned_path.clone(), kind));
             }
             if let Some(node) = self.nodes.get_mut(&ino) {
                 node.origin_v_lbn = Some(v_lbn);
                 node.origin_unique_id = Some(uid);
-                node.origin_disc_path = Some(burned_path);
+                node.origin_disc_path = Some(burned_path.clone());
 
-                let burned_ver = snap.burned_versions[&ino];
                 if kind == VFileType::RegularFile && node.content_version == burned_ver {
                     node.content_dirty = false;
                     if let Some(FileBacking::StagedFile(sp)) = &node.backing {
@@ -2314,8 +2875,12 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
         let mut new_committed_dirs: HashMap<u32, CommittedDirState> = HashMap::new();
         for (&dir_ino, children) in &snap.burned_dir_children {
-            let dir_v = outcome.identities[&dir_ino].0;
-            let parent_ino = snap.burned_dir_parents[&dir_ino];
+            let (Some(&(dir_v, _)), Some(&parent_ino)) = (
+                outcome.identities.get(&dir_ino),
+                snap.burned_dir_parents.get(&dir_ino),
+            ) else {
+                continue;
+            };
             let parent_v = outcome
                 .identities
                 .get(&parent_ino)
@@ -2364,6 +2929,8 @@ impl<D: OpticalDevice> OverlayFs<D> {
 
         self.committed_nodes = new_committed_nodes;
         self.committed_dirs = new_committed_dirs;
+        self.recovered_pending_count = 0;
+        self.awaiting_recovery_confirm = false;
 
         if self.pending_summary().is_dirty() {
             // Concurrent Finder mutations arrived during the burn -> schedule next auto-sync

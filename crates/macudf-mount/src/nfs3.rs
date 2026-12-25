@@ -21,6 +21,8 @@ use crate::error::{MountError, Result};
 
 const MAX_RPC_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_NFS_CONNS: usize = 32;
+const IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(60);
+const RECORD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 const RPC_CALL: u32 = 0;
 const RPC_REPLY: u32 = 1;
@@ -310,17 +312,63 @@ enum RpcReadOutcome {
     Eof,
 }
 
-fn read_rpc_record(stream: &mut TcpStream) -> std::io::Result<RpcReadOutcome> {
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    mut dst: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    while !dst.is_empty() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "NFS server stopping",
+            ));
+        }
+        match stream.read(dst) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "EOF mid-RPC record",
+                ));
+            }
+            Ok(n) => {
+                let tmp = dst;
+                dst = &mut tmp[n..];
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "mid-RPC record read timed out",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_rpc_record(stream: &mut TcpStream, stop: &AtomicBool) -> std::io::Result<RpcReadOutcome> {
     let mut msg = Vec::new();
+    let mut record_deadline: Option<Instant> = None;
+    let mut chunk_buf = [0u8; 65_536];
+
     loop {
         let mut hdr = [0u8; 4];
-        // Read first byte separately when idle so a read timeout between records never desynchronizes
-        // the TCP framing stream mid-record!
+        // Read first byte separately when idle so a 500ms poll timeout between records never
+        // desynchronizes TCP framing, while mid-record reads tolerate up to RECORD_READ_TIMEOUT (10s).
         if msg.is_empty() {
             match stream.read(&mut hdr[0..1]) {
                 Ok(0) => return Ok(RpcReadOutcome::Eof),
                 Ok(1) => {
-                    stream.read_exact(&mut hdr[1..4])?;
+                    let dl = Instant::now() + RECORD_READ_TIMEOUT;
+                    record_deadline = Some(dl);
+                    read_exact_with_deadline(stream, &mut hdr[1..4], dl, stop)?;
                 }
                 Ok(_) => unreachable!(),
                 Err(e)
@@ -332,8 +380,10 @@ fn read_rpc_record(stream: &mut TcpStream) -> std::io::Result<RpcReadOutcome> {
                 Err(e) => return Err(e),
             }
         } else {
-            stream.read_exact(&mut hdr)?;
+            let dl = record_deadline.unwrap_or_else(|| Instant::now() + RECORD_READ_TIMEOUT);
+            read_exact_with_deadline(stream, &mut hdr, dl, stop)?;
         }
+
         let word = u32::from_be_bytes(hdr);
         let last_frag = (word & 0x8000_0000) != 0;
         let len = (word & 0x7FFF_FFFF) as usize;
@@ -343,9 +393,17 @@ fn read_rpc_record(stream: &mut TcpStream) -> std::io::Result<RpcReadOutcome> {
                 "RPC message exceeds 8 MiB limit",
             ));
         }
-        let start = msg.len();
-        msg.resize(start + len, 0);
-        stream.read_exact(&mut msg[start..])?;
+
+        // Read fragment incrementally in <= 64 KiB chunks so memory is allocated only for bytes
+        // that actually arrive (blocking 8 MiB pre-allocation DoS from header-only clients).
+        let dl = record_deadline.unwrap_or_else(|| Instant::now() + RECORD_READ_TIMEOUT);
+        let mut remaining = len;
+        while remaining > 0 {
+            let want = remaining.min(chunk_buf.len());
+            read_exact_with_deadline(stream, &mut chunk_buf[..want], dl, stop)?;
+            msg.extend_from_slice(&chunk_buf[..want]);
+            remaining -= want;
+        }
         if last_frag {
             return Ok(RpcReadOutcome::Message(msg));
         }
@@ -1021,10 +1079,19 @@ fn serve_connection<D: OpticalDevice>(
         let (uid, gid) = current_uid_gid();
 
         let debug = std::env::var_os("MACUDF_NFS_DEBUG").is_some();
+        let mut last_activity = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            let req = match read_rpc_record(&mut stream) {
-                Ok(RpcReadOutcome::Message(bytes)) => bytes,
-                Ok(RpcReadOutcome::IdleTimeout) => continue,
+            let req = match read_rpc_record(&mut stream, &stop) {
+                Ok(RpcReadOutcome::Message(bytes)) => {
+                    last_activity = Instant::now();
+                    bytes
+                }
+                Ok(RpcReadOutcome::IdleTimeout) => {
+                    if last_activity.elapsed() >= IDLE_CONN_TIMEOUT {
+                        break;
+                    }
+                    continue;
+                }
                 Ok(RpcReadOutcome::Eof) => break,
                 Err(_) => break,
             };
@@ -1036,11 +1103,24 @@ fn serve_connection<D: OpticalDevice>(
             if msg_type != RPC_CALL {
                 continue;
             }
-            let (Some(_rpc_ver), Some(prog), Some(_vers), Some(proc_num)) =
+            let (Some(rpc_ver), Some(prog), Some(_vers), Some(proc_num)) =
                 (r.read_u32(), r.read_u32(), r.read_u32(), r.read_u32())
             else {
                 break;
             };
+            if rpc_ver != 2 {
+                let mut w = XdrWriter::new();
+                w.write_u32(xid);
+                w.write_u32(RPC_REPLY);
+                w.write_u32(1); // MSG_DENIED
+                w.write_u32(0); // RPC_MISMATCH
+                w.write_u32(2); // low
+                w.write_u32(2); // high
+                if write_rpc_record(&mut stream, &w.buf).is_err() {
+                    break;
+                }
+                continue;
+            }
             // Skip credential & verifier auth blobs
             let _cred_flavor = r.read_u32();
             let _ = r.skip_opaque();
@@ -1119,7 +1199,10 @@ impl Nfs3MountHandle {
         let accept_thread = thread::Builder::new()
             .name("macudf-nfs3-accept".into())
             .spawn(move || {
+                let mut conn_handles: Vec<JoinHandle<()>> = Vec::new();
+                let mut last_err_log: Option<Instant> = None;
                 while !stop_bg.load(Ordering::Relaxed) {
+                    conn_handles.retain(|h| !h.is_finished());
                     match listener.accept() {
                         Ok((stream, _addr)) => {
                             if active_conns_bg.load(Ordering::SeqCst) >= MAX_NFS_CONNS {
@@ -1131,7 +1214,7 @@ impl Nfs3MountHandle {
                             let stop_conn = Arc::clone(&stop_bg);
                             let auth_conn = Arc::clone(&auth);
                             let conns_clone = Arc::clone(&active_conns_bg);
-                            if thread::Builder::new()
+                            match thread::Builder::new()
                                 .name("macudf-nfs3-conn".into())
                                 .spawn(move || {
                                     serve_connection(
@@ -1141,18 +1224,39 @@ impl Nfs3MountHandle {
                                         auth_conn,
                                         conns_clone,
                                     )
-                                })
-                                .is_err()
-                            {
-                                active_conns_bg.fetch_sub(1, Ordering::SeqCst);
+                                }) {
+                                Ok(h) => conn_handles.push(h),
+                                Err(_) => {
+                                    active_conns_bg.fetch_sub(1, Ordering::SeqCst);
+                                }
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            if last_err_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                                eprintln!("[macudf-nfs3] WARNING: accept() transient error: {e}");
+                                last_err_log = Some(Instant::now());
+                            }
                             thread::sleep(Duration::from_millis(50));
                         }
+                    }
+                }
+                // Wait up to 2.5s for active connection threads to finish and join their handles cleanly
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                while !conn_handles.is_empty() && Instant::now() < deadline {
+                    let mut still_running = Vec::new();
+                    for h in conn_handles {
+                        if h.is_finished() {
+                            let _ = h.join();
+                        } else {
+                            still_running.push(h);
+                        }
+                    }
+                    conn_handles = still_running;
+                    if !conn_handles.is_empty() {
+                        thread::sleep(Duration::from_millis(25));
                     }
                 }
             })?;
@@ -1257,7 +1361,7 @@ impl Nfs3MountHandle {
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
-        let deadline = Instant::now() + Duration::from_millis(1500);
+        let deadline = Instant::now() + Duration::from_millis(2500);
         while self.active_conns.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));
         }

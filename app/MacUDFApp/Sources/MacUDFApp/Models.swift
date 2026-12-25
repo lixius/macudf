@@ -13,6 +13,7 @@ struct DetectedBlankInfo: Codable, Sendable {
 struct DaemonStatus: Codable, Sendable {
     let ok: Bool
     let error: String?
+    let shuttingDown: Bool?
     let macfuse5Available: Bool?
     let macfuse5State: String?
     let autoMount: Bool?
@@ -27,6 +28,7 @@ struct DaemonStatus: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case ok, error, drives, active, logs
+        case shuttingDown = "shutting_down"
         case macfuse5Available = "macfuse5_available"
         case macfuse5State = "macfuse5_state"
         case autoMount = "auto_mount"
@@ -85,7 +87,14 @@ struct ActiveMountInfo: Codable, Sendable {
     let freeBytes: UInt64
     let stagedBytes: UInt64
     let dirtyCount: Int
+    let recoveredPendingCount: Int?
+    let preservedStagingCount: Int?
+    let awaitingRecoveryConfirm: Bool?
+    let journalMismatch: Bool?
+    let canRepairVat: Bool?
+    let stagingDir: String?
     let isSyncing: Bool
+    let autoSyncPaused: Bool?
     let driveDisconnected: Bool?
     let autoSyncSecs: UInt64
     let vatLba: UInt32?
@@ -109,10 +118,28 @@ struct ActiveMountInfo: Codable, Sendable {
         case freeBytes = "free_bytes"
         case stagedBytes = "staged_bytes"
         case dirtyCount = "dirty_count"
+        case recoveredPendingCount = "recovered_pending_count"
+        case preservedStagingCount = "preserved_staging_count"
+        case awaitingRecoveryConfirm = "awaiting_recovery_confirm"
+        case journalMismatch = "journal_mismatch"
+        case canRepairVat = "can_repair_vat"
+        case stagingDir = "staging_dir"
         case isSyncing = "is_syncing"
+        case autoSyncPaused = "auto_sync_paused"
         case driveDisconnected = "drive_disconnected"
         case autoSyncSecs = "auto_sync_secs"
         case vatLba = "vat_lba"
+    }
+}
+
+struct ExportStagingResponse: Codable, Sendable {
+    let ok: Bool
+    let error: String?
+    let exportedCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error
+        case exportedCount = "exported_count"
     }
 }
 

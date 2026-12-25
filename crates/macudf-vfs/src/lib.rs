@@ -5,6 +5,6 @@ pub mod overlay;
 pub use error::{Result, VfsError};
 pub use junk::is_macos_junk_name;
 pub use overlay::{
-    CompletedSync, OverlayFs, PendingSummary, PreparedSync, ROOT_INO, SyncReport, VAttr,
-    VFileType, VStatFs,
+    CompletedSync, CompletedVatRepair, OverlayFs, PendingSummary, PreparedSync, PreparedVatRepair,
+    ROOT_INO, SyncReport, VAttr, VFileType, VStatFs, execute_staging_export,
 };
