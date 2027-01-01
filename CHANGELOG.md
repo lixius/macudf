@@ -3,6 +3,7 @@
 ## v0.5.0（Build 12）
 
 ### 修复
+- 修复勾选「在访达侧边栏显示 MacUDF 文件夹」时 App 直接崩溃（`SIGSEGV`）的问题：`kLSSharedFileListItemLast` 是魔术哨兵指针 `0x2` 而非对象，在 Swift 中调用 `.takeUnretainedValue()` 会触发 `objc_retain(0x2)` 崩溃；现已改用原生指针安全传入并正确释放返回值。
 - 修复后台 IPC 通信偶发报「后台引擎响应无法解析（非法 JSON）」或「未能读取数据，因为它的格式不正确」的问题：macOS 上从非阻塞 `UnixListener` 接受的连接会继承 `O_NONBLOCK`，导致后台回完正常响应后立即触发 `EAGAIN` 并追加第二行错误 JSON；现已恢复阻塞模式，客户端也只解析首行响应。
 - 修复 macFUSE 旧版 FSKit 扩展在卸载时崩溃导致弹盘超时、被迫取消弹仓的问题：当 FUSE 循环已退出且内核挂载表确认卸载完成时，不再因 `/sbin/umount` 超时而中止弹仓（且避免触碰卡死的挂载目录）。
 - 设置页显示当前已安装的 macFUSE 版本号，低于 `5.5.0` 时提示更新并提供一键升级按钮。

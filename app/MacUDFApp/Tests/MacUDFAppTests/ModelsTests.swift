@@ -74,4 +74,19 @@ struct ModelsTests {
         #expect(!MacFuseInstaller.isVersionOlder("5.5.1", than: "5.5.0"))
         #expect(!MacFuseInstaller.isVersionOlder("5.10.0", than: "5.5.0"))
     }
+
+    @Test func finderSidebarInsertAndRemoveDoesNotCrash() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("macudf-sidebar-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer {
+            FinderIntegration.removeFromSidebar(url: tmp)
+            try? FileManager.default.removeItem(at: tmp)
+        }
+        #expect(!FinderIntegration.isInSidebar(url: tmp))
+        #expect(FinderIntegration.insertSidebarItem(url: tmp, displayName: "MacUDF Test"))
+        #expect(FinderIntegration.isInSidebar(url: tmp))
+        #expect(FinderIntegration.removeFromSidebar(url: tmp))
+        #expect(!FinderIntegration.isInSidebar(url: tmp))
+    }
 }

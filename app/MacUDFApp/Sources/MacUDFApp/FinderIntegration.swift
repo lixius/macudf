@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import CoreServices
+import Darwin
 import Foundation
 
 /// Finder integration for the mount root (`~/MacUDF/Discs`): sidebar favourite + disc folder icon.
@@ -35,10 +36,20 @@ enum FinderIntegration {
     }
 
     @available(macOS, deprecated: 10.11)
-    static func isInSidebar() -> Bool {
-        let target = mountRootURL.standardizedFileURL.path
+    static func isInSidebar(url: URL = mountRootURL) -> Bool {
+        let target = url.standardizedFileURL.path
         return sidebarItems().contains { $0.1.standardizedFileURL.path == target }
     }
+
+    private typealias InsertItemURLFn = @convention(c) (
+        UnsafeRawPointer,       // inList
+        UnsafeRawPointer?,      // insertAfterThisItem (may be sentinel 0x1 / 0x2!)
+        CFString?,              // inDisplayName
+        UnsafeRawPointer?,      // inIconRef
+        CFURL,                  // inURL
+        CFDictionary?,          // inPropertiesToSet
+        CFArray?                // inPropertiesToClear
+    ) -> UnsafeMutableRawPointer?
 
     /// Adds `~/MacUDF/Discs` to the Finder sidebar (and gives it a disc icon). Returns success.
     @available(macOS, deprecated: 10.11)
@@ -46,25 +57,44 @@ enum FinderIntegration {
     static func addToSidebar() -> Bool {
         try? FileManager.default.createDirectory(at: mountRootURL, withIntermediateDirectories: true)
         applyFolderIcon()
-        if isInSidebar() { return true }
-        guard let list = favoritesList() else { return false }
-        let item = LSSharedFileListInsertItemURL(
-            list,
-            kLSSharedFileListItemLast.takeUnretainedValue(),
-            "MacUDF 光盘" as CFString,
-            nil,
-            mountRootURL as CFURL,
-            nil,
-            nil
-        )
-        return item != nil
+        return insertSidebarItem(url: mountRootURL, displayName: "MacUDF 光盘")
     }
 
     @available(macOS, deprecated: 10.11)
     @discardableResult
-    static func removeFromSidebar() -> Bool {
+    static func insertSidebarItem(url: URL, displayName: String) -> Bool {
+        if isInSidebar(url: url) { return true }
+        guard let list = favoritesList(),
+              let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "LSSharedFileListInsertItemURL")
+        else { return false }
+        // `kLSSharedFileListItemLast` is a magic sentinel pointer (`0x2`), NOT a real CF/ObjC
+        // object. Calling `.takeUnretainedValue()` bridges it into Swift ARC which calls
+        // `objc_retain(0x2)` and crashes with SIGSEGV! Pass its raw opaque pointer directly.
+        let insertFn = unsafeBitCast(sym, to: InsertItemURLFn.self)
+        let lastSentinel = kLSSharedFileListItemLast.toOpaque()
+        let inserted: UnsafeMutableRawPointer? = withExtendedLifetime(list) {
+            insertFn(
+                Unmanaged.passUnretained(list).toOpaque(),
+                lastSentinel,
+                displayName as CFString,
+                nil,
+                url as CFURL,
+                nil,
+                nil
+            )
+        }
+        if let ptr = inserted {
+            Unmanaged<CFTypeRef>.fromOpaque(ptr).release()
+            return true
+        }
+        return false
+    }
+
+    @available(macOS, deprecated: 10.11)
+    @discardableResult
+    static func removeFromSidebar(url targetURL: URL = mountRootURL) -> Bool {
         guard let list = favoritesList() else { return false }
-        let target = mountRootURL.standardizedFileURL.path
+        let target = targetURL.standardizedFileURL.path
         var removed = false
         for (item, url) in sidebarItems() where url.standardizedFileURL.path == target {
             removed = LSSharedFileListItemRemove(list, item) == noErr || removed
