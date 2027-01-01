@@ -13,10 +13,10 @@ pub enum MountError {
 impl fmt::Display for MountError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::FuseUnavailable(msg) => write!(f, "macFUSE 5 unavailable: {msg}"),
-            Self::MountFailed(msg) => write!(f, "Mount failed: {msg}"),
-            Self::UnmountFailed(msg) => write!(f, "Unmount failed: {msg}"),
+            Self::Io(e) => write!(f, "读写错误: {e}"),
+            Self::FuseUnavailable(msg) => write!(f, "macFUSE 5 不可用: {msg}"),
+            Self::MountFailed(msg) => write!(f, "挂载失败: {msg}"),
+            Self::UnmountFailed(msg) => write!(f, "卸载失败: {msg}"),
         }
     }
 }

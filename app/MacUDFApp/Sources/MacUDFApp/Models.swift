@@ -26,9 +26,23 @@ struct DaemonStatus: Codable, Sendable {
     let active: ActiveMountInfo?
     let lastError: String?
     let logs: [String]?
+    let mountPhase: String?
+    let mountPhaseSecs: UInt64?
+    let mountInProgress: Bool?
+    let mediaNote: MediaNote?
+    let logPath: String?
+    let preventingSleep: Bool?
+    let fastTakeover: Bool?
 
     enum CodingKeys: String, CodingKey {
         case ok, error, drives, active, logs
+        case mountPhase = "mount_phase"
+        case mountPhaseSecs = "mount_phase_secs"
+        case mountInProgress = "mount_in_progress"
+        case mediaNote = "media_note"
+        case logPath = "log_path"
+        case preventingSleep = "preventing_sleep"
+        case fastTakeover = "fast_takeover"
         case shuttingDown = "shutting_down"
         case shutdownPending = "shutdown_pending"
         case macfuse5Available = "macfuse5_available"
@@ -40,6 +54,50 @@ struct DaemonStatus: Codable, Sendable {
         case progressTotal = "progress_total"
         case lastError = "last_error"
     }
+}
+
+/// Pages shown inside the menu bar popover.
+enum PopoverPage: Sendable {
+    case main, logs, settings, onboarding
+}
+
+struct MediaNote: Codable, Sendable, Equatable {
+    /// `foreign` | `read_error` | `mount_error` | `cancelled`
+    let kind: String
+    let message: String
+}
+
+/// Human readable label for the daemon's `mount_phase`.
+func mountPhaseTitle(_ phase: String) -> String {
+    switch phase {
+    case "waiting_system": return "macOS 正在检查光盘…"
+    case "checking": return "正在识别光盘…"
+    case "reading": return "正在读取光盘目录结构…"
+    case "mounting": return "正在挂载…"
+    case "cancelling": return "正在取消读取（光驱完成当前扇区后停止）…"
+    default: return "正在处理光盘…"
+    }
+}
+
+func mountPhaseHint(_ phase: String) -> String? {
+    switch phase {
+    case "waiting_system", "reading":
+        return "遇到难读扇区时可能需要 1–3 分钟，完成后会自动挂载。"
+    default:
+        return nil
+    }
+}
+
+/// Translate MMC disc status strings (`Incomplete (Appendable)` …) into Chinese.
+func discStatusTitle(_ raw: String) -> String {
+    let lower = raw.lowercased()
+    if lower.hasPrefix("empty") { return "空白盘" }
+    if lower.hasPrefix("incomplete") { return "未封盘，可追加写入" }
+    if lower.hasPrefix("complete") { return "已封盘（只读）" }
+    if lower.hasPrefix("other") { return "可随机写入（DVD-RAM/BD-RE 等）" }
+    if lower.hasPrefix("no media") { return "无光盘" }
+    if lower == "unknown" { return "未知" }
+    return raw
 }
 
 struct DriveEntry: Codable, Identifiable, Sendable {

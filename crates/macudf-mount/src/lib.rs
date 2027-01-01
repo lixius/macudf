@@ -234,12 +234,9 @@ impl<D: OpticalDevice + Send + 'static> MountedVolume<D> {
             }
             MountBackendChoice::Auto => {
                 let reason = if !fuse3::is_available() {
-                    Some("macFUSE 5 (libfuse3) is not installed".into())
+                    Some("未安装 macFUSE 5".into())
                 } else if !fuse3::is_fskit_registered() {
-                    Some(
-                        "macFUSE 5 FSKit extension is not registered yet (register & restart Mac, or keep using Built-in NFSv3)"
-                            .into(),
-                    )
+                    Some("macFUSE 5 的 FSKit 扩展尚未注册（在设置中注册并重启 Mac 后生效）".into())
                 } else {
                     match fuse3::Fuse3MountHandle::mount(
                         Arc::clone(&fs),
@@ -260,7 +257,18 @@ impl<D: OpticalDevice + Send + 'static> MountedVolume<D> {
                     }
                 };
 
-                let handle = nfs3::Nfs3MountHandle::mount(Arc::clone(&fs), mountpoint)?;
+                // A failed/timed-out macFUSE attempt cleans up via `bounded_unmount`, which removes
+                // the (empty) mountpoint directory. Recreate it, otherwise `mount_nfs` fails with
+                // "realpath ...: No such file or directory".
+                fs::create_dir_all(mountpoint)?;
+                let handle = nfs3::Nfs3MountHandle::mount(Arc::clone(&fs), mountpoint).map_err(
+                    |e| match &reason {
+                        Some(r) => MountError::MountFailed(format!(
+                            "{e}（此前 macFUSE 5 挂载也失败：{r}）"
+                        )),
+                        None => e,
+                    },
+                )?;
                 let port = handle.port();
                 Ok(Self {
                     fs,

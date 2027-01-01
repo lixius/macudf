@@ -10,10 +10,33 @@ enum UnixSocketRPC {
         let data = try JSONSerialization.data(withJSONObject: fields, options: [])
         guard let line = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "MacUDF", code: -3, userInfo: [
-                NSLocalizedDescriptionKey: "Failed to serialize IPC JSON command"
+                NSLocalizedDescriptionKey: "无法生成发送给后台引擎的请求"
             ])
         }
         return line
+    }
+
+    /// Decode a daemon reply, turning opaque Foundation decoding errors
+    /// ("未能读取数据，因为它的格式不正确") into a message that shows what was actually received.
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            let raw = String(decoding: data.prefix(300), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail: String
+            switch error {
+            case DecodingError.keyNotFound(let key, _):
+                detail = "缺少字段 \(key.stringValue)"
+            case DecodingError.typeMismatch(_, let ctx), DecodingError.valueNotFound(_, let ctx):
+                detail = "字段类型不符 \(ctx.codingPath.map(\.stringValue).joined(separator: "."))"
+            default:
+                detail = "非法 JSON"
+            }
+            throw NSError(domain: "MacUDF", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "后台引擎响应无法解析（\(detail)）：\(raw.isEmpty ? "<空>" : raw)"
+            ])
+        }
     }
 
     static func send(socketPath: String, command: [String: Any], timeoutSecs: Int = 600) throws -> Data {
@@ -25,7 +48,7 @@ enum UnixSocketRPC {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
-                NSLocalizedDescriptionKey: "socket() failed: \(errno)"
+                NSLocalizedDescriptionKey: "无法连接后台引擎（socket 错误 \(errno)）"
             ])
         }
         defer { Darwin.close(fd) }
@@ -40,7 +63,7 @@ enum UnixSocketRPC {
         let bytes = Array(socketPath.utf8)
         guard bytes.count < maxLen else {
             throw NSError(domain: "MacUDF", code: -1, userInfo: [
-                NSLocalizedDescriptionKey: "Socket path too long"
+                NSLocalizedDescriptionKey: "后台引擎通信路径过长"
             ])
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
@@ -57,7 +80,7 @@ enum UnixSocketRPC {
         }
         guard rc == 0 else {
             throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
-                NSLocalizedDescriptionKey: "Cannot connect to macudf daemon (\(socketPath))"
+                NSLocalizedDescriptionKey: "无法连接后台引擎，正在自动重启，请稍候再试"
             ])
         }
 
@@ -68,7 +91,7 @@ enum UnixSocketRPC {
                 let n = Darwin.write(fd, rawBuf.baseAddress!.advanced(by: sent), rawBuf.count - sent)
                 if n <= 0 {
                     throw NSError(domain: "MacUDF", code: Int(errno), userInfo: [
-                        NSLocalizedDescriptionKey: "write() to daemon failed"
+                        NSLocalizedDescriptionKey: "向后台引擎发送请求失败"
                     ])
                 }
                 sent += n
@@ -109,14 +132,49 @@ final class MacUDFController: ObservableObject {
     @Published var localProgressDone: UInt64 = 0
     @Published var localProgressTotal: UInt64 = 0
     @Published var dismissInstallPrompt: Bool = false
-    @Published var errorBanner: String?
+    @Published var errorBanner: String? {
+        didSet {
+            if errorBanner != oldValue {
+                errorBannerTime = errorBanner == nil ? nil : Date()
+            }
+        }
+    }
+    /// When the current error banner appeared (shown next to the message, included in "copy").
+    @Published var errorBannerTime: Date?
+    @Published var notificationsEnabled: Bool = NotificationPresenter.shared.isEnabled {
+        didSet { NotificationPresenter.shared.isEnabled = notificationsEnabled }
+    }
     @Published var infoBanner: String?
-    @Published var backendPref: BackendPreference = .auto
+    @Published var backendPref: BackendPreference = BackendPreference(
+        rawValue: UserDefaults.standard.string(forKey: "backendPref") ?? ""
+    ) ?? .auto {
+        didSet { UserDefaults.standard.set(backendPref.rawValue, forKey: "backendPref") }
+    }
+    /// Auto-sync interval of the currently mounted disc (mirrors the daemon).
     @Published var autoSyncSecs: UInt64 = 15
-    @Published var autoMount: Bool = true
+    /// Auto-sync interval applied to every newly mounted disc (Settings).
+    @Published var defaultAutoSyncSecs: UInt64 = {
+        let v = UserDefaults.standard.object(forKey: "defaultAutoSyncSecs") as? Int ?? 15
+        return [0, 5, 15].contains(v) ? UInt64(v) : 15
+    }() {
+        didSet { UserDefaults.standard.set(Int(defaultAutoSyncSecs), forKey: "defaultAutoSyncSecs") }
+    }
+    /// User preference (persisted); pushed to the daemon, which always starts with auto-mount on.
+    @Published var autoMount: Bool = UserDefaults.standard.object(forKey: "autoMount") as? Bool ?? true
+    @Published var revealOnMount: Bool = UserDefaults.standard.object(forKey: "revealOnMount") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(revealOnMount, forKey: "revealOnMount") }
+    }
     @Published var launchAtLogin: Bool = false
-    @Published var formatLabel: String = "MACUDF_DISC"
+    @Published var formatLabel: String = UserDefaults.standard.string(forKey: "formatLabel") ?? "MACUDF_DISC" {
+        didSet { UserDefaults.standard.set(formatLabel, forKey: "formatLabel") }
+    }
     @Published var showLogs: Bool = false
+    @Published var page: PopoverPage =
+        UserDefaults.standard.bool(forKey: "onboardingDone") ? .main : .onboarding
+    /// Experimental: grab newly inserted discs before the macOS filesystem probe (daemon default off).
+    @Published var fastTakeover: Bool = UserDefaults.standard.bool(forKey: "fastTakeover")
+    @Published var inFinderSidebar: Bool = false
+    @Published var onboardingStep: Int = 0
 
     let socketPath: String = MacUDFController.defaultSocketPath()
     private var daemonProcess: Process?
@@ -126,6 +184,14 @@ final class MacUDFController: ObservableObject {
     private var isRefreshingStatus: Bool = false
     private var isStartingDaemon: Bool = false
     private var didSendShutdown: Bool = false
+    /// Last daemon `last_error` copied into the banner, so a dismissed error is not re-shown on
+    /// every 0.6 s poll (it only reappears if the daemon reports a *different* error).
+    private var lastAppliedDaemonError: String?
+    private var lastAutoMountPush: Date = .distantPast
+    private var lastFastTakeoverPush: Date = .distantPast
+    private var lastStatusRefresh: Date = .distantPast
+    /// Set by the menu bar delegate; the popover being open switches polling to the fast rate.
+    var isPopoverVisible = false
 
     private static func defaultSocketPath() -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -138,6 +204,10 @@ final class MacUDFController: ObservableObject {
 
     init() {
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        NotificationPresenter.shared.setup(
+            requestAuthorization: UserDefaults.standard.bool(forKey: "onboardingDone")
+        )
+        refreshFinderSidebarState()
         Task { [weak self] in
             await self?.startDaemonIfNeededAsync()
             self?.startPolling()
@@ -207,16 +277,34 @@ final class MacUDFController: ObservableObject {
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.refreshStatus()
+                await self?.refreshStatusIfDue()
             }
         }
         Task { await refreshStatus() }
+    }
+
+    /// Poll fast (0.6 s) only while something is happening or the popover is open; otherwise every
+    /// 4 s. Keeps the menu bar icon and notifications timely without hammering the daemon / IOKit.
+    private func refreshStatusIfDue() async {
+        let st = status
+        let hot = isPopoverVisible
+            || isBusy
+            || st == nil
+            || st?.mountInProgress == true
+            || st?.mountPhase != nil
+            || st?.active?.isSyncing == true
+            || !(st?.progressPhase ?? "").isEmpty
+            || consecutivePollFailures > 0
+        let interval: TimeInterval = hot ? 0.5 : 4.0
+        guard Date().timeIntervalSince(lastStatusRefresh) >= interval else { return }
+        await refreshStatus()
     }
 
     func refreshStatus() async {
         // Single-flight guard: never pile up overlapping blocking socket reads in the cooperative pool!
         guard !isRefreshingStatus else { return }
         isRefreshingStatus = true
+        lastStatusRefresh = Date()
         defer { isRefreshingStatus = false }
 
         let sock = socketPath
@@ -227,7 +315,7 @@ final class MacUDFController: ObservableObject {
                     jsonLine: #"{"cmd":"status"}"#,
                     timeoutSecs: 5
                 )
-                let decoded = try JSONDecoder().decode(DaemonStatus.self, from: data)
+                let decoded = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
                 return .success(decoded)
             } catch {
                 return .failure(error)
@@ -238,9 +326,22 @@ final class MacUDFController: ObservableObject {
         case .success(let st):
             consecutivePollFailures = 0
             let prevMount = lastKnownMountpoint
+            if let old = status {
+                StatusTransitionNotifier.notify(old: old, new: st)
+            }
             status = st
-            if let am = st.autoMount {
-                autoMount = am
+            // The daemon always boots with auto-mount on: re-apply the persisted preference.
+            if let am = st.autoMount, am != autoMount,
+               Date().timeIntervalSince(lastAutoMountPush) > 3
+            {
+                lastAutoMountPush = Date()
+                pushAutoMount(autoMount)
+            }
+            if let ft = st.fastTakeover, ft != fastTakeover,
+               Date().timeIntervalSince(lastFastTakeoverPush) > 3
+            {
+                lastFastTakeoverPush = Date()
+                pushFastTakeover(fastTakeover)
             }
             if let act = st.active {
                 lastKnownMountpoint = act.mountpoint
@@ -250,15 +351,29 @@ final class MacUDFController: ObservableObject {
                 } else {
                     autoSyncSecs = s < 10 ? 5 : 15
                 }
-                // Automatically reveal in Finder when a disc gets auto-mounted on insert
-                if prevMount == nil && !isBusy {
-                    revealMountInFinder(path: act.mountpoint)
+                if prevMount == nil {
+                    // Auto-mounted discs start at the daemon default (15 s): apply the user's default.
+                    if act.autoSyncSecs != defaultAutoSyncSecs {
+                        updateAutoSync(secs: defaultAutoSyncSecs)
+                    }
+                    if !isBusy {
+                        // A successful (auto-)mount supersedes any stale error from earlier attempts.
+                        errorBanner = nil
+                        if revealOnMount {
+                            revealMountInFinder(path: act.mountpoint)
+                        }
+                    }
                 }
             } else {
                 lastKnownMountpoint = nil
             }
             if let err = st.lastError, !err.isEmpty {
-                errorBanner = err
+                if err != lastAppliedDaemonError {
+                    lastAppliedDaemonError = err
+                    errorBanner = err
+                }
+            } else {
+                lastAppliedDaemonError = nil
             }
         case .failure:
             // Auto-restart daemon if it unexpectedly exited while the menu bar app stays alive
@@ -270,13 +385,134 @@ final class MacUDFController: ObservableObject {
         }
     }
 
+    func cancelMount() {
+        let sock = socketPath
+        Task {
+            let result = await Task.detached { () -> Result<DaemonStatus, Error> in
+                do {
+                    let data = try UnixSocketRPC.send(
+                        socketPath: sock,
+                        command: ["cmd": "cancel_mount"],
+                        timeoutSecs: 10
+                    )
+                    return .success(try UnixSocketRPC.decode(DaemonStatus.self, from: data))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch result {
+            case .success(let resp):
+                if resp.ok {
+                    self.status = resp
+                } else if let e = resp.error {
+                    self.errorBanner = e
+                }
+            case .failure(let err):
+                self.errorBanner = err.localizedDescription
+            }
+        }
+    }
+
+    /// Full daemon log (`~/Library/Logs/MacUDF/daemon.log`) in Console.app / default viewer.
+    func openFullLog() {
+        let path = status?.logPath
+            ?? (FileManager.default.homeDirectoryForCurrentUser.path as NSString)
+                .appendingPathComponent("Library/Logs/MacUDF/daemon.log")
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.open(url)
+        } else {
+            errorBanner = "还没有生成完整日志（\(path)）"
+        }
+    }
+
+    /// Copy the current error with timestamp, context and recent daemon logs for bug reports.
+    func copyErrorDetails() {
+        var lines: [String] = []
+        if let err = errorBanner {
+            let time = errorBannerTime.map {
+                DateFormatter.localizedString(from: $0, dateStyle: .short, timeStyle: .medium)
+            } ?? "-"
+            lines.append("[\(time)] \(err)")
+        }
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        lines.append("MacUDF \(version) · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        if let act = status?.active {
+            lines.append("已挂载: \(act.label) · \(act.mediaProfile) · \(act.backend)")
+        } else if let drv = status?.drives?.first {
+            lines.append("光驱: \(drv.name) · 有盘: \(drv.hasMedia)")
+        }
+        if let logs = status?.logs, !logs.isEmpty {
+            lines.append("--- 最近日志 ---")
+            lines.append(contentsOf: logs.suffix(20))
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        infoBanner = "错误详情已复制到剪贴板"
+    }
+
+    func ejectDrive(index: Int = 0) {
+        // While a (manual) mount is still reading the disc, `isBusy` is set: eject must still work,
+        // the daemon cancels the read first, so bypass the single-action guard in that case.
+        if isBusy {
+            guard status?.mountInProgress == true else { return }
+            let sock = socketPath
+            infoBanner = "正在取消读取并弹出光盘…"
+            Task {
+                let result = await Task.detached { () -> Result<DaemonStatus, Error> in
+                    do {
+                        let data = try UnixSocketRPC.send(
+                            socketPath: sock,
+                            command: ["cmd": "eject_drive", "drive_index": index],
+                            timeoutSecs: 200
+                        )
+                        return .success(try UnixSocketRPC.decode(DaemonStatus.self, from: data))
+                    } catch {
+                        return .failure(error)
+                    }
+                }.value
+                self.infoBanner = nil
+                switch result {
+                case .success(let resp):
+                    if resp.ok {
+                        self.status = resp
+                        self.probeInfo = nil
+                        self.errorBanner = nil
+                    } else {
+                        self.errorBanner = resp.error ?? "弹出失败"
+                    }
+                case .failure(let err):
+                    self.errorBanner = err.localizedDescription
+                }
+            }
+            return
+        }
+        runAction("正在弹出光盘...") { sock in
+            let data = try UnixSocketRPC.send(
+                socketPath: sock,
+                command: ["cmd": "eject_drive", "drive_index": index],
+                timeoutSecs: 200
+            )
+            let resp = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
+            await MainActor.run {
+                if resp.ok {
+                    self.status = resp
+                    self.probeInfo = nil
+                    self.errorBanner = nil
+                } else {
+                    self.errorBanner = resp.error ?? "弹出失败"
+                }
+            }
+        }
+    }
+
     func probeDrive(index: Int = 0) {
         runAction("正在探测光盘...") { sock in
             let data = try UnixSocketRPC.send(
                 socketPath: sock,
                 command: ["cmd": "probe_drive", "drive_index": index]
             )
-            let resp = try JSONDecoder().decode(ProbeResponse.self, from: data)
+            let resp = try UnixSocketRPC.decode(ProbeResponse.self, from: data)
             await MainActor.run {
                 self.probeInfo = resp
                 if !resp.ok {
@@ -294,7 +530,7 @@ final class MacUDFController: ObservableObject {
                 socketPath: sock,
                 command: ["cmd": "format", "drive_index": index, "label": label]
             )
-            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            let resp = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if !resp.ok {
                     self.errorBanner = resp.error ?? "格式化失败"
@@ -308,7 +544,7 @@ final class MacUDFController: ObservableObject {
 
     func mountDrive(index: Int = 0) {
         let backend = backendPref.rawValue
-        let syncSecs = autoSyncSecs
+        let syncSecs = defaultAutoSyncSecs
         runAction("正在挂载光盘...") { sock in
             let data = try UnixSocketRPC.send(
                 socketPath: sock,
@@ -319,7 +555,7 @@ final class MacUDFController: ObservableObject {
                     "auto_sync_secs": syncSecs,
                 ]
             )
-            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            let resp = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
                     self.status = resp
@@ -350,7 +586,7 @@ final class MacUDFController: ObservableObject {
                 socketPath: sock,
                 command: ["cmd": "sync", "confirm_recovery": confirmRecovery]
             )
-            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            let resp = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
                     self.status = resp
@@ -376,6 +612,53 @@ final class MacUDFController: ObservableObject {
 
     func setAutoMount(_ enabled: Bool) {
         autoMount = enabled
+        UserDefaults.standard.set(enabled, forKey: "autoMount")
+        pushAutoMount(enabled)
+    }
+
+    func setFastTakeover(_ enabled: Bool) {
+        fastTakeover = enabled
+        UserDefaults.standard.set(enabled, forKey: "fastTakeover")
+        pushFastTakeover(enabled)
+    }
+
+    private func pushFastTakeover(_ enabled: Bool) {
+        let sock = socketPath
+        Task.detached {
+            _ = try? UnixSocketRPC.send(
+                socketPath: sock,
+                command: ["cmd": "set_fast_takeover", "enabled": enabled]
+            )
+        }
+    }
+
+    func refreshFinderSidebarState() {
+        inFinderSidebar = FinderIntegration.isInSidebar()
+    }
+
+    func setFinderSidebar(_ on: Bool) {
+        if on {
+            if !FinderIntegration.addToSidebar() {
+                errorBanner = "无法添加到访达侧边栏，可手动把 ~/MacUDF/Discs 拖到侧边栏"
+            }
+        } else {
+            FinderIntegration.removeFromSidebar()
+        }
+        refreshFinderSidebarState()
+    }
+
+    func finishOnboarding() {
+        UserDefaults.standard.set(true, forKey: "onboardingDone")
+        onboardingStep = 0
+        page = .main
+    }
+
+    func requestNotificationPermission() {
+        NotificationPresenter.shared.setup()
+        notificationsEnabled = true
+    }
+
+    private func pushAutoMount(_ enabled: Bool) {
         let sock = socketPath
         Task.detached {
             _ = try? UnixSocketRPC.send(
@@ -383,6 +666,36 @@ final class MacUDFController: ObservableObject {
                 command: ["cmd": "set_auto_mount", "enabled": enabled]
             )
         }
+    }
+
+    /// Diagnostics bundle for bug reports (Settings → 诊断).
+    func copyDiagnostics() {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        var lines = [
+            "MacUDF \(version) (\(build)) · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "macFUSE: \(status?.macfuse5State ?? "?") · 自动挂载: \(autoMount) · 挂载方式: \(backendPref.rawValue)",
+        ]
+        if let act = status?.active {
+            lines.append("已挂载: \(act.label) · \(act.mediaProfile) · \(act.backend) · 会话: \(act.sessionState ?? "?")")
+        }
+        for d in status?.drives ?? [] {
+            lines.append("光驱: \(d.name) rev \(d.revision) · 有盘: \(d.hasMedia) · \(d.bsdName ?? "-")")
+        }
+        if let note = status?.mediaNote { lines.append("光盘结论: [\(note.kind)] \(note.message)") }
+        if let err = errorBanner { lines.append("当前错误: \(err)") }
+        lines.append("--- 最近日志 ---")
+        lines.append(contentsOf: (status?.logs ?? []).suffix(30))
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        infoBanner = "诊断信息已复制到剪贴板"
+    }
+
+    func openMountRootInFinder() {
+        let root = (FileManager.default.homeDirectoryForCurrentUser.path as NSString)
+            .appendingPathComponent("MacUDF/Discs")
+        try? FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: root))
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -401,6 +714,22 @@ final class MacUDFController: ObservableObject {
     }
 
     func unmount(closeSession: Bool, eject: Bool, syncFirst: Bool = true) {
+        if closeSession {
+            guard confirmAction(
+                title: "弹出并关闭会话？",
+                message: "关闭会话后，Windows、其他 Mac 和老设备都能直接读取这张光盘。\n\n代价：会额外占用约 10–25 MB 光盘空间（会话引导区），且无法撤销。之后仍可继续追加写入（会开启新会话）。\n\n只在 Mac 上用 MacUDF 继续写入的话，选「弹出」即可。",
+                confirmButton: "关闭会话并弹出",
+                destructive: false
+            ) else { return }
+        }
+        if !syncFirst, let dirty = status?.active?.dirtyCount, dirty > 0 {
+            guard confirmAction(
+                title: "跳过同步并强制卸载？",
+                message: "还有 \(dirty) 项改动没有刻录到光盘。强制卸载后这些改动不会写入光盘，但会保留在本机暂存区，下次插入这张光盘时可以恢复或导出。",
+                confirmButton: "强制卸载",
+                destructive: true
+            ) else { return }
+        }
         let label: String
         if !syncFirst {
             label = "正在强制卸载（保留本机暂存）..."
@@ -422,7 +751,7 @@ final class MacUDFController: ObservableObject {
                     "eject": eject,
                 ]
             )
-            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            let resp = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
                     self.status = resp
@@ -460,7 +789,7 @@ final class MacUDFController: ObservableObject {
                 socketPath: sock,
                 command: ["cmd": "export_staging", "dest_dir": destPath]
             )
-            let resp = try JSONDecoder().decode(ExportStagingResponse.self, from: data)
+            let resp = try UnixSocketRPC.decode(ExportStagingResponse.self, from: data)
             await MainActor.run {
                 if resp.ok {
                     let count = resp.exportedCount ?? 0
@@ -529,7 +858,7 @@ final class MacUDFController: ObservableObject {
                 socketPath: sock,
                 command: ["cmd": "discard_staging", "scope": scope]
             )
-            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            let resp = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
                     self.status = resp
@@ -558,7 +887,7 @@ final class MacUDFController: ObservableObject {
                 socketPath: sock,
                 command: ["cmd": "repair_vat"]
             )
-            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            let resp = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
                     self.status = resp
@@ -577,7 +906,7 @@ final class MacUDFController: ObservableObject {
                 socketPath: sock,
                 jsonLine: #"{"cmd":"register_macfuse"}"#
             )
-            let resp = try JSONDecoder().decode(DaemonStatus.self, from: data)
+            let resp = try UnixSocketRPC.decode(DaemonStatus.self, from: data)
             await MainActor.run {
                 if resp.ok {
                     self.status = resp

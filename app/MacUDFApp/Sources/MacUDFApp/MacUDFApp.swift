@@ -7,7 +7,7 @@ import SwiftUI
 /// `NSPopover` anchored to `.minY` of the status bar button always keeps its top edge glued directly
 /// beneath the menu bar icon across every expand/collapse transition.
 @MainActor
-final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
+final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
     let controller = MacUDFController()
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
@@ -21,12 +21,13 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
             button.target = self
             button.action = #selector(togglePopover(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            updateStatusButton(active: controller.status?.active)
+            refreshStatusButton()
         }
 
         let pop = NSPopover()
         pop.behavior = .transient
         pop.animates = true
+        pop.delegate = self
         let rootView = PopoverContentView(controller: controller) { [weak self] newHeight in
             DispatchQueue.main.async {
                 self?.updatePopoverHeight(newHeight)
@@ -40,34 +41,89 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
 
         controller.$status
             .receive(on: RunLoop.main)
-            .sink { [weak self] st in
-                self?.updateStatusButton(active: st?.active)
+            .sink { [weak self] _ in
+                self?.refreshStatusButton()
             }
             .store(in: &cancellables)
+        controller.$errorBanner
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshStatusButton()
+            }
+            .store(in: &cancellables)
+
+        if !UserDefaults.standard.bool(forKey: "onboardingDone") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.showPopover(page: .onboarding)
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .macUDFShowPopover,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.showPopover()
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         controller.sendShutdownIfNeeded()
     }
 
-    private func updateStatusButton(active: ActiveMountInfo?) {
+    private func refreshStatusButton() {
         guard let button = statusItem?.button else { return }
+        let st = controller.status
+        let active = st?.active
         let symbolName: String
-        let titleText: String
+        var titleText = ""
+        var tooltip = "MacUDF"
+        let noteIsError = st?.mediaNote.map { $0.kind == "read_error" || $0.kind == "mount_error" } ?? false
         if let act = active {
-            symbolName = act.isSyncing ? "arrow.triangle.2.circlepath.circle.fill" : "opticaldisc.fill"
-            titleText = act.dirtyCount > 0 ? " \(act.dirtyCount)" : ""
+            if act.driveDisconnected == true {
+                symbolName = "cable.connector.slash"
+                tooltip = "MacUDF · 光驱已断开"
+            } else if act.isSyncing {
+                symbolName = "arrow.triangle.2.circlepath.circle.fill"
+                tooltip = "MacUDF · 正在刻录「\(act.label)」"
+                if let total = st?.progressTotal, total > 0 {
+                    let pct = min(100, Int(Double(st?.progressDone ?? 0) / Double(total) * 100))
+                    titleText = " \(pct)%"
+                    tooltip += " \(pct)%"
+                }
+            } else if act.autoSyncPaused == true || controller.errorBanner != nil {
+                symbolName = "exclamationmark.triangle.fill"
+                tooltip = "MacUDF · 需要处理：点击查看"
+            } else {
+                symbolName = "opticaldisc.fill"
+                tooltip = "MacUDF · 已挂载「\(act.label)」"
+            }
+            if act.dirtyCount > 0 && titleText.isEmpty {
+                titleText = " \(act.dirtyCount)"
+                tooltip += " · \(act.dirtyCount) 项待刻录"
+            }
+        } else if let phase = st?.mountPhase {
+            symbolName = "ellipsis.circle"
+            tooltip = "MacUDF · \(mountPhaseTitle(phase))"
+        } else if noteIsError || controller.errorBanner != nil {
+            symbolName = "exclamationmark.triangle"
+            tooltip = "MacUDF · 出现问题：点击查看"
         } else {
             symbolName = "opticaldisc"
-            titleText = ""
+            tooltip = st?.drives?.first?.hasMedia == true ? "MacUDF · 光盘未挂载" : "MacUDF"
         }
         let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MacUDF")?
             .withSymbolConfiguration(cfg)
+            ?? NSImage(systemSymbolName: "opticaldisc", accessibilityDescription: "MacUDF")
         img?.isTemplate = true
         button.image = img
         button.imagePosition = titleText.isEmpty ? .imageOnly : .imageLeading
         button.title = titleText
+        button.toolTip = tooltip + "（右键打开快捷菜单）"
+        button.setAccessibilityLabel(tooltip)
     }
 
     private func updatePopoverHeight(_ height: CGFloat) {
@@ -78,16 +134,105 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
-        guard let button = statusItem.button else { return }
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            showQuickMenu()
+            return
+        }
         if popover.isShown {
             popover.performClose(sender)
         } else {
-            NSApp.activate(ignoringOtherApps: true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
-            Task { await controller.refreshStatus() }
+            showPopover()
         }
     }
+
+    private func showPopover(page: PopoverPage = .main) {
+        controller.page = UserDefaults.standard.bool(forKey: "onboardingDone") ? page : .onboarding
+        guard let button = statusItem.button, !popover.isShown else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        controller.isPopoverVisible = true
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        Task { await controller.refreshStatus() }
+    }
+
+    // MARK: Right-click quick menu
+
+    private func showQuickMenu() {
+        guard let button = statusItem.button else { return }
+        if popover.isShown { popover.performClose(nil) }
+        let menu = NSMenu()
+        let st = controller.status
+        let busy = controller.isBusy
+
+        func add(_ title: String, _ key: String = "", enabled: Bool = true, action: Selector) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = self
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+
+        if let act = st?.active {
+            let header = NSMenuItem(title: "「\(act.label)」· \(act.dirtyCount > 0 ? "\(act.dirtyCount) 项待刻录" : "已同步")", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            menu.addItem(.separator())
+            add("在访达中打开", action: #selector(menuOpenFinder))
+            add("立即同步", enabled: act.dirtyCount > 0 && !busy && !act.isSyncing, action: #selector(menuSync))
+            add("弹出", enabled: !busy && !act.isSyncing, action: #selector(menuEject))
+        } else if let drv = st?.drives?.first {
+            let header = NSMenuItem(
+                title: st?.mountPhase.map(mountPhaseTitle) ?? (drv.hasMedia ? "光盘未挂载" : "光驱中没有光盘"),
+                action: nil,
+                keyEquivalent: ""
+            )
+            header.isEnabled = false
+            menu.addItem(header)
+            menu.addItem(.separator())
+            if let p = st?.mountPhase, ["checking", "reading", "mounting"].contains(p) {
+                add("取消读取", action: #selector(menuCancelMount))
+            } else {
+                add("挂载", enabled: drv.hasMedia && !busy && st?.mountPhase == nil, action: #selector(menuMount))
+            }
+            add(drv.hasMedia ? "弹出光盘" : "打开托盘", enabled: !busy, action: #selector(menuEjectUnmounted))
+        } else {
+            let header = NSMenuItem(title: "未检测到光驱", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+        }
+        menu.addItem(.separator())
+        add("打开 MacUDF 面板", action: #selector(menuShowPopover))
+        add("设置…", action: #selector(menuOpenSettings))
+        add("运行日志", action: #selector(menuOpenLog))
+        menu.addItem(.separator())
+        add("退出 MacUDF", action: #selector(menuQuit))
+
+        // Let the system present it exactly like other menu bar extras: anchored under the status item,
+        // status item highlighted while open, standard menu appearance. `menuDidClose` detaches it again
+        // so a normal left click keeps toggling the popover.
+        menu.delegate = self
+        menu.autoenablesItems = false // honour the explicit isEnabled states above
+        statusItem.menu = menu
+        button.performClick(nil)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        controller.isPopoverVisible = false
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        statusItem.menu = nil
+    }
+
+    @objc private func menuOpenFinder() { controller.openInFinder() }
+    @objc private func menuSync() { controller.syncNow(confirmRecovery: false) }
+    @objc private func menuEject() { controller.unmount(closeSession: false, eject: true) }
+    @objc private func menuEjectUnmounted() { controller.ejectDrive(index: 0) }
+    @objc private func menuMount() { controller.mountDrive(index: 0) }
+    @objc private func menuCancelMount() { controller.cancelMount() }
+    @objc private func menuShowPopover() { showPopover() }
+    @objc private func menuOpenLog() { showPopover(page: .logs) }
+    @objc private func menuOpenSettings() { showPopover(page: .settings) }
+    @objc private func menuQuit() { controller.shutdownAndQuit() }
 }
 
 @main
@@ -129,44 +274,10 @@ struct PopoverContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Header
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(controller.status?.active != nil ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.12))
-                        .frame(width: 34, height: 34)
-                    Image(systemName: "opticaldisc.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(controller.status?.active != nil ? Color.accentColor : Color.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("MacUDF 光盘 U 盘模式")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(controller.status?.macfuse5Available == true ? Color.green : Color.blue)
-                            .frame(width: 6, height: 6)
-                        Text(controller.status?.macfuse5Available == true ? "macFUSE 5 (FSKit) 就绪" : "零依赖内置 NFSv3 引擎")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Spacer()
-
-                Button {
-                    Task { await controller.refreshStatus() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .background(Color.primary.opacity(0.06), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("刷新状态")
+            if controller.page == .main || controller.page == .onboarding {
+                mainHeader
+            } else {
+                subPageHeader
             }
 
             if let err = controller.errorBanner {
@@ -175,10 +286,27 @@ struct PopoverContentView: View {
                         .foregroundStyle(.red)
                         .font(.caption)
                         .padding(.top, 1)
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        HStack(spacing: 8) {
+                            if let t = controller.errorBannerTime {
+                                Text(t, format: .dateTime.hour().minute().second())
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("复制详情") {
+                                controller.copyErrorDetails()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                            .help("复制错误、时间、版本和最近日志，方便反馈问题")
+                        }
+                    }
                     Spacer()
                     Button {
                         controller.errorBanner = nil
@@ -188,6 +316,8 @@ struct PopoverContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .help("关闭")
+                    .accessibilityLabel("关闭错误提示")
                 }
                 .padding(10)
                 .background(
@@ -198,6 +328,7 @@ struct PopoverContentView: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color.red.opacity(0.2), lineWidth: 1)
                 )
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             if let info = controller.infoBanner {
@@ -219,6 +350,7 @@ struct PopoverContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("关闭提示")
                 }
                 .padding(10)
                 .background(
@@ -229,116 +361,103 @@ struct PopoverContentView: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color.green.opacity(0.22), lineWidth: 1)
                 )
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            if let mfState = controller.status?.macfuse5State,
-               (mfState == "needs_registration" || mfState == "disabled" || (mfState == "not_installed" && !controller.dismissInstallPrompt)) {
-                MacFuseSetupBanner(controller: controller, state: mfState)
-            }
+            switch controller.page {
+            case .main:
+                if let mfState = controller.status?.macfuse5State,
+                   (mfState == "needs_registration" || mfState == "disabled" || (mfState == "not_installed" && !controller.dismissInstallPrompt)) {
+                    MacFuseSetupBanner(controller: controller, state: mfState)
+                }
 
-            let daemonPhase = controller.status?.progressPhase ?? ""
-            let useLocalProg = !controller.localProgressPhase.isEmpty
-            let activePhase = useLocalProg ? controller.localProgressPhase : daemonPhase
-            let progDone = useLocalProg ? controller.localProgressDone : (controller.status?.progressDone ?? 0)
-            let progTotal = useLocalProg ? controller.localProgressTotal : (controller.status?.progressTotal ?? 0)
-            let showProgress = controller.isBusy || (controller.status?.active?.isSyncing == true) || !activePhase.isEmpty
-            if showProgress {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(!activePhase.isEmpty ? activePhase : (controller.busyLabel.isEmpty ? "正在刻录同步..." : controller.busyLabel))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if progTotal > 0 {
-                            let pct = min(100, Int((Double(progDone) / Double(progTotal)) * 100.0))
-                            Text("\(pct)%")
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    if progTotal > 0 {
-                        let frac = min(1.0, Double(progDone) / Double(progTotal))
-                        ProgressView(value: frac)
-                            .tint(.accentColor)
-                        HStack {
-                            Text("\(formatBytes(progDone)) / \(formatBytes(progTotal))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                let daemonPhase = controller.status?.progressPhase ?? ""
+                let useLocalProg = !controller.localProgressPhase.isEmpty
+                let activePhase = useLocalProg ? controller.localProgressPhase : daemonPhase
+                let progDone = useLocalProg ? controller.localProgressDone : (controller.status?.progressDone ?? 0)
+                let progTotal = useLocalProg ? controller.localProgressTotal : (controller.status?.progressTotal ?? 0)
+                let mountPhaseShownInCard = controller.status?.active == nil && controller.status?.mountPhase != nil
+                let showProgress = !mountPhaseShownInCard
+                    && (controller.isBusy || (controller.status?.active?.isSyncing == true) || !activePhase.isEmpty)
+                if showProgress {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(!activePhase.isEmpty ? activePhase : (controller.busyLabel.isEmpty ? "正在刻录同步..." : controller.busyLabel))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
                             Spacer()
+                            if progTotal > 0 {
+                                let pct = min(100, Int((Double(progDone) / Double(progTotal)) * 100.0))
+                                Text("\(pct)%")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
                         }
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.1))
-                )
-            }
-
-            if let active = controller.status?.active {
-                MountedDiscSection(controller: controller, active: active)
-            } else {
-                UnmountedDriveSection(controller: controller)
-            }
-
-            // Quick preferences row (Auto-Mount & Launch at Login)
-            HStack(spacing: 12) {
-                Toggle("插盘自动挂载", isOn: Binding(
-                    get: { controller.autoMount },
-                    set: { controller.setAutoMount($0) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.caption)
-
-                Toggle("开机自启", isOn: Binding(
-                    get: { controller.launchAtLogin },
-                    set: { controller.setLaunchAtLogin($0) }
-                ))
-                .toggleStyle(.checkbox)
-                .font(.caption)
-
-                Spacer()
-            }
-
-            // Logs disclosure
-            DisclosureGroup(isExpanded: $controller.showLogs) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array((controller.status?.logs ?? []).suffix(12).enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(size: 10.5, design: .monospaced))
+                        if controller.status?.preventingSleep == true {
+                            Label("刻录中已阻止 Mac 睡眠，完成后自动恢复", systemImage: "moon.zzz")
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
+                        }
+                        if progTotal > 0 {
+                            let frac = min(1.0, Double(progDone) / Double(progTotal))
+                            ProgressView(value: frac)
+                                .tint(.accentColor)
+                            HStack {
+                                Text("\(formatBytes(progDone)) / \(formatBytes(progTotal))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
                         }
                     }
-                    .padding(8)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.1))
+                    )
                 }
-                .frame(height: 92)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(nsColor: .textBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                )
-                .padding(.top, 4)
-            } label: {
-                Text("运行日志")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+
+                if let active = controller.status?.active {
+                    MountedDiscSection(controller: controller, active: active)
+                } else {
+                    UnmountedDriveSection(controller: controller)
+                }
+
+            case .logs:
+                LogViewerPage(controller: controller)
+            case .settings:
+                SettingsPage(controller: controller)
+            case .onboarding:
+                OnboardingPage(controller: controller)
             }
 
+            if controller.page != .onboarding {
             Divider()
 
-            HStack {
-                Text("UDF 2.01 + VAT · 自动过滤 .DS_Store / ._*")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+            HStack(spacing: 14) {
+                Button {
+                    controller.page = controller.page == .settings ? .main : .settings
+                } label: {
+                    Label("设置", systemImage: "gearshape")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(controller.page == .settings ? Color.accentColor : .secondary)
+                .keyboardShortcut(",", modifiers: .command)
+                .help("设置 (⌘,)")
+
+                Button {
+                    controller.page = controller.page == .logs ? .main : .logs
+                } label: {
+                    Label("日志", systemImage: "doc.text.magnifyingglass")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(controller.page == .logs ? Color.accentColor : .secondary)
+                .keyboardShortcut("l", modifiers: .command)
+                .help("运行日志 (⌘L)")
+
                 Spacer()
                 Button("退出") {
                     controller.shutdownAndQuit()
@@ -346,15 +465,88 @@ struct PopoverContentView: View {
                 .buttonStyle(.plain)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.red)
+                .keyboardShortcut("q", modifiers: .command)
+                .help("安全退出 (⌘Q)：会先等待进行中的刻录完成")
+            }
+            .font(.caption)
             }
         }
         .padding(16)
         .frame(width: 380)
+        .animation(.easeInOut(duration: 0.18), value: controller.page)
+        .animation(.easeInOut(duration: 0.18), value: controller.errorBanner)
+        .animation(.easeInOut(duration: 0.18), value: controller.infoBanner)
+        .animation(.easeInOut(duration: 0.18), value: controller.status?.mountPhase)
+        .animation(.easeInOut(duration: 0.18), value: controller.status?.mediaNote)
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.height
         } action: { newHeight in
             onHeightChange?(newHeight)
+        }
+    }
+
+    private var mainHeader: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(controller.status?.active != nil ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.12))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "opticaldisc.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(controller.status?.active != nil ? Color.accentColor : Color.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("MacUDF 光盘 U 盘模式")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(controller.status?.macfuse5Available == true ? Color.green : Color.blue)
+                        .frame(width: 6, height: 6)
+                    Text(controller.status?.macfuse5Available == true ? "macFUSE 5 (FSKit) 就绪" : "零依赖内置 NFSv3 引擎")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            Button {
+                Task { await controller.refreshStatus() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("r", modifiers: .command)
+            .help("刷新状态 (⌘R)")
+            .accessibilityLabel("刷新状态")
+        }
+    }
+
+    private var subPageHeader: some View {
+        HStack(spacing: 8) {
+            Button {
+                controller.page = .main
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 26, height: 26)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .help("返回 (Esc)")
+            .accessibilityLabel("返回")
+
+            Text(controller.page == .logs ? "运行日志" : "设置")
+                .font(.system(size: 14, weight: .semibold))
+            Spacer()
         }
     }
 }
@@ -524,6 +716,20 @@ struct MountedDiscSection: View {
         active.overheadBytes ?? 0
     }
 
+    /// Explains how the capacity numbers add up (users otherwise see mismatching totals).
+    var capacityTooltip: String {
+        let accounted = liveDataBytes + overheadBytes + active.stagedBytes + active.freeBytes
+        var s = "文件 \(formatBytes(liveDataBytes)) + 系统占用 \(formatBytes(overheadBytes))"
+        if active.stagedBytes > 0 {
+            s += " + 待刻录 \(formatBytes(active.stagedBytes))"
+        }
+        s += " + 可用 \(formatBytes(active.freeBytes)) ≈ 共 \(formatBytes(max(accounted, active.totalBytes)))"
+        s += "\n\n蓝色：当前有效文件。"
+        s += "\n橙色（系统占用）：会话引导区、写入补齐、UDF 目录与 VAT 元数据，以及已删除/被覆盖文件的历史扇区（一次性光盘无法回收）。"
+        s += "\n绿色：尚未刻录、暂存在本机的文件。"
+        return s
+    }
+
     var sessionBadgeInfo: (text: String, color: Color, tooltip: String) {
         let sessions = active.numSessions ?? 1
         let track = active.activeTrack ?? 1
@@ -573,6 +779,8 @@ struct MountedDiscSection: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .keyboardShortcut("o", modifiers: .command)
+                        .help("在访达中打开 (⌘O)")
                     }
 
                     // Status chips: Backend + Session state + VAT
@@ -600,11 +808,19 @@ struct MountedDiscSection: View {
                         }
                     }
 
-                    if active.fallbackReason != nil {
-                        Text("已自动启用零依赖内置 NFSv3（注册 macFUSE 5 并重启后将自动切换原生 FSKit）")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    if let reason = active.fallbackReason {
+                        let notInstalled = reason.contains("未安装") || reason.contains("尚未注册")
+                            || reason.contains("not installed") || reason.contains("not registered")
+                        Label(
+                            notInstalled
+                                ? "已使用内置 NFSv3（注册 macFUSE 5 并重启后可切换原生 FSKit）"
+                                : "macFUSE 挂载失败，已自动改用内置 NFSv3（读写不受影响）",
+                            systemImage: "info.circle"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help("原因：\(reason)")
                     }
 
                     // Multi-segment color-coded capacity bar
@@ -615,7 +831,7 @@ struct MountedDiscSection: View {
                             overheadBytes: overheadBytes,
                             stagedBytes: active.stagedBytes
                         )
-                        .help("蓝色：当前有效文件占用；橙色：会话引导区间隔、300扇区补齐、UDF 元数据及已删除文件历史扇区；绿色：尚未刻录的暂存文件。")
+                        .help(capacityTooltip)
 
                         HStack(spacing: 8) {
                             HStack(spacing: 4) {
@@ -625,7 +841,7 @@ struct MountedDiscSection: View {
                             }
                             HStack(spacing: 4) {
                                 Circle().fill(Color.orange).frame(width: 6, height: 6)
-                                Text("补齐/开销 \(formatBytes(overheadBytes))")
+                                Text("系统占用 \(formatBytes(overheadBytes))")
                                     .foregroundStyle(.secondary)
                             }
                             if active.stagedBytes > 0 {
@@ -641,6 +857,7 @@ struct MountedDiscSection: View {
                         .font(.caption2.monospacedDigit())
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                        .help(capacityTooltip)
 
                         HStack {
                             Text("可用 \(formatBytes(active.freeBytes))")
@@ -651,6 +868,7 @@ struct MountedDiscSection: View {
                                 .foregroundStyle(.tertiary)
                         }
                         .font(.caption2.monospacedDigit())
+                        .help(capacityTooltip)
                     }
                 }
             }
@@ -731,6 +949,8 @@ struct MountedDiscSection: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.regular)
+                    .keyboardShortcut("s", modifiers: .command)
+                    .help("立即把待刻录变更写入光盘 (⌘S)")
                     .disabled(active.dirtyCount == 0 || controller.isBusy || active.isSyncing)
 
                     if active.autoSyncPaused == true {
@@ -883,39 +1103,43 @@ struct MountedDiscSection: View {
             }
 
             HStack(spacing: 8) {
-                Button {
+                Menu {
+                    Button {
+                        controller.unmount(closeSession: true, eject: true)
+                    } label: {
+                        Label("弹出并关闭会话（给 Windows / 老设备读）…", systemImage: "lock.circle")
+                    }
+                    Button {
+                        controller.unmount(closeSession: false, eject: false)
+                    } label: {
+                        Label("仅卸载，不弹出光盘", systemImage: "externaldrive.badge.minus")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        controller.unmount(closeSession: false, eject: false, syncFirst: false)
+                    } label: {
+                        Label("跳过同步强制卸载（保留本机暂存）…", systemImage: "exclamationmark.triangle")
+                    }
+                } label: {
+                    Label("弹出", systemImage: "eject.fill")
+                        .frame(maxWidth: .infinity)
+                } primaryAction: {
                     controller.unmount(closeSession: false, eject: true)
-                } label: {
-                    Label("快速弹出", systemImage: "eject.fill")
-                        .frame(maxWidth: .infinity)
                 }
+                .menuStyle(.button)
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .help("同步缓存后弹出，保留会话开放以便继续追加写入")
-
-                Button {
-                    controller.unmount(closeSession: true, eject: true)
-                } label: {
-                    Label("兼容弹出(关会话)", systemImage: "lock.circle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .help("同步并关闭会话（补齐300扇区+AVDP+VAT），确保其他 Mac/Windows/老设备可直接读取")
+                .disabled(controller.isBusy || active.isSyncing)
+                .keyboardShortcut("e", modifiers: .command)
+                .help("弹出 (⌘E)：先把改动写入光盘再弹出，会话保持开放，下次可继续写。点 ⌄ 查看更多弹出方式。")
             }
 
-            HStack {
-                Button("仅卸载（不弹仓）") {
-                    controller.unmount(closeSession: false, eject: false)
-                }
-                .buttonStyle(.plain)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                Spacer()
-                if (controller.errorBanner != nil || active.awaitingRecoveryConfirm == true)
-                    && active.driveDisconnected != true
-                {
-                    Button("跳过同步强制卸载") {
+            if (controller.errorBanner != nil || active.awaitingRecoveryConfirm == true)
+                && active.driveDisconnected != true
+            {
+                HStack {
+                    Spacer()
+                    Button("跳过同步强制卸载…") {
                         controller.unmount(closeSession: false, eject: false, syncFirst: false)
                     }
                     .buttonStyle(.plain)
@@ -973,103 +1197,247 @@ struct UnmountedDriveSection: View {
                 }
             } else {
                 ForEach(drives) { drv in
-                    CardContainer {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Image(systemName: "opticaldiscdrive.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(Color.accentColor)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(drv.name) (rev \(drv.revision))")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(drv.hasMedia ? "已检测到光盘 (\(drv.bsdName ?? "未分配"))" : "无光盘")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("探测") {
-                                    controller.probeDrive(index: drv.index)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-
-                            if let blank = controller.status?.detectedBlank {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("检测到空白光盘: \(blank.profile) · 可用 \(formatBytes(blank.freeBytes))")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    HStack {
-                                        TextField("卷标名称", text: $controller.formatLabel)
-                                            .textFieldStyle(.roundedBorder)
-                                            .controlSize(.small)
-                                        Button("初始化 UDF 2.01") {
-                                            controller.formatBlankDisc(index: drv.index)
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                        .disabled(controller.isBusy)
-                                    }
-                                }
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(Color.accentColor.opacity(0.08))
-                                )
-                            } else if let probe = controller.probeInfo, probe.ok {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("介质: \(probe.profile ?? "未知") · 状态: \(probe.discStatus ?? "未知")")
-                                        .font(.caption)
-                                        .foregroundStyle(.primary)
-                                    if let free = probe.freeBytes, free > 0 {
-                                        Text("可用空间: \(formatBytes(free))")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(Color(nsColor: .textBackgroundColor))
-                                )
-                            }
-
-                            Picker("挂载方式", selection: $controller.backendPref) {
-                                ForEach(BackendPreference.allCases) { opt in
-                                    Text(opt.title).tag(opt)
-                                }
-                            }
-                            .controlSize(.small)
-
-                            if controller.status?.detectedBlank == nil && controller.probeInfo?.isBlank == true {
-                                HStack {
-                                    TextField("卷标名称", text: $controller.formatLabel)
-                                        .textFieldStyle(.roundedBorder)
-                                        .controlSize(.small)
-                                    Button("初始化 UDF 2.01") {
-                                        controller.formatBlankDisc(index: drv.index)
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                                    .disabled(controller.isBusy)
-                                }
-                            }
-
-                            Button {
-                                controller.mountDrive(index: drv.index)
-                            } label: {
-                                Label("挂载为可写 U 盘模式", systemImage: "externaldrive.fill.badge.plus")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(controller.isBusy)
-                        }
-                    }
+                    DriveCard(controller: controller, drv: drv)
                 }
             }
         }
+    }
+}
+
+private struct DriveCard: View {
+    @ObservedObject var controller: MacUDFController
+    let drv: DriveEntry
+
+    private var phase: String? { controller.status?.mountPhase }
+    private var reading: Bool { controller.status?.mountInProgress == true || phase != nil }
+
+    private var subtitle: String {
+        if let p = phase { return mountPhaseTitle(p) }
+        if !drv.hasMedia { return "无光盘 · 可点 ⏏ 打开托盘" }
+        if drv.isMounted { return "已由 macOS 打开（\(drv.bsdName ?? "")）" }
+        return "已插入光盘，未挂载"
+    }
+
+    var body: some View {
+        CardContainer {
+            VStack(alignment: .leading, spacing: 10) {
+                header
+
+                if let p = phase {
+                    phaseRow(p)
+                } else if let note = controller.status?.mediaNote, drv.hasMedia {
+                    noteRow(note)
+                }
+
+                blankInitRow
+
+                if let probe = controller.probeInfo, probe.ok, controller.status?.detectedBlank == nil,
+                   probe.isBlank != true
+                {
+                    probeRow(probe)
+                }
+
+                Button {
+                    controller.mountDrive(index: drv.index)
+                } label: {
+                    Label(reading ? "正在读取光盘…" : "挂载为可写 U 盘模式", systemImage: "externaldrive.fill.badge.plus")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(controller.isBusy || reading || !drv.hasMedia)
+                .keyboardShortcut("m", modifiers: .command)
+                .help(drv.hasMedia ? "挂载 (⌘M)" : "请先放入光盘")
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            Image(systemName: "opticaldiscdrive.fill")
+                .font(.title3)
+                .foregroundStyle(Color.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(drv.name) (rev \(drv.revision))")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button("探测") {
+                controller.probeDrive(index: drv.index)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(controller.isBusy || reading || !drv.hasMedia)
+            .help("读取介质类型、封盘状态和剩余空间")
+            Button {
+                controller.ejectDrive(index: drv.index)
+            } label: {
+                Image(systemName: "eject.fill")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(controller.isBusy && !reading)
+            .keyboardShortcut("e", modifiers: .command)
+            .help(
+                reading
+                    ? "取消读取并弹出光盘 (⌘E)"
+                    : (drv.hasMedia ? "弹出光盘 (⌘E)" : "打开光驱托盘 (⌘E)")
+            )
+            .accessibilityLabel(reading ? "取消读取并弹出光盘" : (drv.hasMedia ? "弹出光盘" : "打开光驱托盘"))
+        }
+    }
+
+    private func phaseRow(_ p: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(mountPhaseTitle(p))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                    if let hint = mountPhaseHint(p) {
+                        Text(hint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer()
+                if let secs = controller.status?.mountPhaseSecs, secs >= 3 {
+                    Text(elapsed(secs))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if controller.status?.mountInProgress == true && ["checking", "reading", "mounting"].contains(p) {
+                HStack {
+                    Spacer()
+                    Button("取消读取") {
+                        controller.cancelMount()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("停止读取这张光盘（光驱完成当前扇区后停止），之后可重试或弹出")
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.accentColor.opacity(0.08))
+        )
+    }
+
+    private func noteRow(_ note: MediaNote) -> some View {
+        let (icon, tint): (String, Color) = {
+            switch note.kind {
+            case "read_error", "mount_error": return ("exclamationmark.triangle.fill", .orange)
+            case "cancelled": return ("pause.circle.fill", .secondary)
+            default: return ("info.circle.fill", .blue)
+            }
+        }()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: icon)
+                    .foregroundStyle(tint)
+                    .font(.caption)
+                    .padding(.top, 1)
+                Text(note.message)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 6) {
+                Spacer()
+                if note.kind != "foreign" {
+                    Button("重试") {
+                        controller.mountDrive(index: drv.index)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(controller.isBusy)
+                }
+                Button {
+                    controller.ejectDrive(index: drv.index)
+                } label: {
+                    Label("弹出", systemImage: "eject")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(controller.isBusy)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(tint.opacity(0.08))
+        )
+    }
+
+    /// Single blank-disc initialisation entry (auto-detected on insert or found via 探测).
+    @ViewBuilder
+    private var blankInitRow: some View {
+        let detected = controller.status?.detectedBlank
+        let probedBlank = controller.probeInfo?.isBlank == true
+        if detected != nil || probedBlank {
+            let profile = detected?.profile ?? controller.probeInfo?.profile ?? "空白盘"
+            let free = detected?.freeBytes ?? controller.probeInfo?.freeBytes ?? 0
+            VStack(alignment: .leading, spacing: 6) {
+                Text("检测到空白光盘：\(profile)\(free > 0 ? " · 可用 \(formatBytes(free))" : "")")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text("初始化后即可像 U 盘一样直接拖入文件，文件会在后台自动刻录。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    TextField("卷标名称", text: $controller.formatLabel)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                    Button("初始化 UDF 2.01") {
+                        controller.formatBlankDisc(index: drv.index)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(controller.isBusy)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.08))
+            )
+        }
+    }
+
+    private func probeRow(_ probe: ProbeResponse) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("介质：\(probe.profile ?? "未知") · \(discStatusTitle(probe.discStatus ?? "Unknown"))")
+                .font(.caption)
+                .foregroundStyle(.primary)
+            if let free = probe.freeBytes, free > 0 {
+                Text("剩余可写：\(formatBytes(free))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color(nsColor: .textBackgroundColor))
+        )
+    }
+
+    private func elapsed(_ secs: UInt64) -> String {
+        secs >= 60 ? String(format: "%d:%02d", secs / 60, secs % 60) : "\(secs) 秒"
     }
 }

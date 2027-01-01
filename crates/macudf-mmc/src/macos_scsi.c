@@ -221,7 +221,7 @@ static CFMutableDictionaryRef create_optical_matching_dict(void) {
     return matching;
 }
 
-int32_t macudf_list_drives(MacOpticalDriveInfo *out_drives, size_t max_count) {
+int32_t macudf_list_drives(MacOpticalDriveInfo *out_drives, size_t max_count, int32_t check_exclusive) {
     CFMutableDictionaryRef matching = create_optical_matching_dict();
     if (!matching) return -1;
 
@@ -254,10 +254,13 @@ int32_t macudf_list_drives(MacOpticalDriveInfo *out_drives, size_t max_count) {
                 &info->is_mounted
             );
 
-            /* Check exclusive availability via kIOMMCDeviceUserClientTypeID -> MMCDeviceInterface -> SCSITaskDeviceInterface */
+            /* Check exclusive availability via kIOMMCDeviceUserClientTypeID -> MMCDeviceInterface -> SCSITaskDeviceInterface.
+             * Expensive (creates an MMC user client + Authorization round trip per call), so the frequent
+             * status polls skip it; only explicit diagnostics ask for it. */
+            info->exclusive_available = 1;
             IOCFPlugInInterface **plugin = NULL;
             SInt32 score = 0;
-            if (IOCreatePlugInInterfaceForService(
+            if (check_exclusive && IOCreatePlugInInterfaceForService(
                     service,
                     kIOMMCDeviceUserClientTypeID,
                     kIOCFPlugInInterfaceID,
@@ -286,6 +289,55 @@ int32_t macudf_list_drives(MacOpticalDriveInfo *out_drives, size_t max_count) {
     return count;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * Fast takeover ("preclaim", experimental).
+ *
+ * When a disc is inserted, DiskArbitration immediately runs its own filesystem probe
+ * (`udf.util -p`). On CD-R/DVD-R with an open session that probe reads the unwritten tail and the
+ * drive retries for ~2 minutes, holding the media so MacUDF cannot get exclusive access.
+ * If armed (the drive was seen empty), we react to the IOKit first-publish of the new IOMedia and
+ * grab exclusive access before the probe opens the device. The handle is parked here and handed
+ * to the next `macudf_open_drive()` for that drive.
+ * ------------------------------------------------------------------------------------------- */
+static pthread_mutex_t g_pre_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_pre_enabled = 0;
+static uint64_t g_pre_armed_drive = 0;
+static uint64_t g_pre_drive = 0;
+static MacScsiHandle *g_pre_handle = NULL;
+static uint64_t g_pre_generation = 0;
+
+void macudf_preclaim_set_enabled(int32_t enabled) {
+    pthread_mutex_lock(&g_pre_lock);
+    g_pre_enabled = enabled ? 1 : 0;
+    if (!g_pre_enabled) g_pre_armed_drive = 0;
+    pthread_mutex_unlock(&g_pre_lock);
+}
+
+void macudf_preclaim_arm(uint64_t drive_entry_id) {
+    pthread_mutex_lock(&g_pre_lock);
+    if (g_pre_enabled) g_pre_armed_drive = drive_entry_id;
+    pthread_mutex_unlock(&g_pre_lock);
+}
+
+uint64_t macudf_preclaim_generation(uint64_t drive_entry_id) {
+    pthread_mutex_lock(&g_pre_lock);
+    uint64_t gen = (g_pre_handle && g_pre_drive == drive_entry_id) ? g_pre_generation : 0;
+    pthread_mutex_unlock(&g_pre_lock);
+    return gen;
+}
+
+static MacScsiHandle *take_preclaimed(uint64_t drive_entry_id) {
+    MacScsiHandle *h = NULL;
+    pthread_mutex_lock(&g_pre_lock);
+    if (g_pre_handle && g_pre_drive == drive_entry_id) {
+        h = g_pre_handle;
+        g_pre_handle = NULL;
+        g_pre_drive = 0;
+    }
+    pthread_mutex_unlock(&g_pre_lock);
+    return h;
+}
+
 MacScsiHandle *macudf_open_drive(
     uint64_t registry_entry_id,
     int32_t unmount_first,
@@ -295,6 +347,11 @@ MacScsiHandle *macudf_open_drive(
 ) {
     if (io_return_out) *io_return_out = 0;
     if (err_msg && err_msg_len > 0) err_msg[0] = '\0';
+
+    MacScsiHandle *pre = take_preclaimed(registry_entry_id);
+    if (pre) {
+        return pre;
+    }
 
     CFMutableDictionaryRef matching = IORegistryEntryIDMatching(registry_entry_id);
     if (!matching) {
@@ -632,9 +689,89 @@ static DADissenterRef optical_mount_approval_cb(DADiskRef disk, void *context) {
     return NULL;
 }
 
+/* Walk up from an IOMedia to the MMC authoring device that `macudf_list_drives` reports. */
+static uint64_t drive_entry_for_media(io_service_t media) {
+    io_registry_entry_t cur = media;
+    IOObjectRetain(cur);
+    for (int depth = 0; depth < 16 && cur != IO_OBJECT_NULL; depth++) {
+        CFTypeRef cat = IORegistryEntryCreateCFProperty(
+            cur, CFSTR(kIOPropertySCSITaskDeviceCategory), kCFAllocatorDefault, 0);
+        int is_authoring = 0;
+        if (cat) {
+            is_authoring = CFGetTypeID(cat) == CFStringGetTypeID() &&
+                CFStringCompare((CFStringRef)cat, CFSTR(kIOPropertySCSITaskAuthoringDevice), 0) == kCFCompareEqualTo;
+            CFRelease(cat);
+        }
+        if (is_authoring) {
+            uint64_t id = 0;
+            IORegistryEntryGetRegistryEntryID(cur, &id);
+            IOObjectRelease(cur);
+            return id;
+        }
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        kern_return_t kr = IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent);
+        IOObjectRelease(cur);
+        cur = (kr == KERN_SUCCESS) ? parent : IO_OBJECT_NULL;
+    }
+    if (cur != IO_OBJECT_NULL) IOObjectRelease(cur);
+    return 0;
+}
+
+static void optical_media_published_cb(void *refcon, io_iterator_t iter) {
+    (void)refcon;
+    io_service_t media;
+    while ((media = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        int optical = IOObjectConformsTo(media, "IOCDMedia") ||
+                      IOObjectConformsTo(media, "IODVDMedia") ||
+                      IOObjectConformsTo(media, "IOBDMedia");
+        uint64_t drive = optical ? drive_entry_for_media(media) : 0;
+        IOObjectRelease(media);
+        if (!drive) continue;
+
+        pthread_mutex_lock(&g_pre_lock);
+        int go = g_pre_enabled && g_pre_armed_drive == drive && g_pre_handle == NULL;
+        if (go) g_pre_armed_drive = 0; /* one-shot: re-armed only after the drive is seen empty again */
+        pthread_mutex_unlock(&g_pre_lock);
+        if (!go) continue;
+
+        int32_t io_ret = 0;
+        char err[256];
+        MacScsiHandle *h = macudf_open_drive(drive, 0, &io_ret, err, sizeof(err));
+        if (h) {
+            pthread_mutex_lock(&g_pre_lock);
+            if (g_pre_handle) {
+                pthread_mutex_unlock(&g_pre_lock);
+                macudf_close_drive(h);
+            } else {
+                g_pre_handle = h;
+                g_pre_drive = drive;
+                g_pre_generation++;
+                pthread_mutex_unlock(&g_pre_lock);
+            }
+        }
+    }
+}
+
 static void *mount_blocker_thread(void *arg) {
     MacMountBlocker *b = (MacMountBlocker *)arg;
     b->run_loop = CFRunLoopGetCurrent();
+
+    /* Fast takeover: watch for newly published optical media (armed per drive, see above). */
+    IONotificationPortRef notify_port = IONotificationPortCreate(kIOMainPortDefault);
+    io_iterator_t media_iter = IO_OBJECT_NULL;
+    if (notify_port) {
+        CFRunLoopAddSource(b->run_loop, IONotificationPortGetRunLoopSource(notify_port), kCFRunLoopDefaultMode);
+        CFMutableDictionaryRef match = IOServiceMatching(kIOMediaClass);
+        if (match) {
+            CFDictionarySetValue(match, CFSTR(kIOMediaWholeKey), kCFBooleanTrue);
+            if (IOServiceAddMatchingNotification(notify_port, kIOFirstPublishNotification, match,
+                    optical_media_published_cb, NULL, &media_iter) == KERN_SUCCESS) {
+                /* Drain the iterator to arm the notification; media present at startup is ignored. */
+                io_service_t m;
+                while ((m = IOIteratorNext(media_iter)) != IO_OBJECT_NULL) IOObjectRelease(m);
+            }
+        }
+    }
     b->session = DAApprovalSessionCreate(kCFAllocatorDefault);
     if (b->session) {
         DARegisterDiskMountApprovalCallback(
@@ -654,6 +791,8 @@ static void *mount_blocker_thread(void *arg) {
         CFRelease(b->session);
         b->session = NULL;
     }
+    if (media_iter != IO_OBJECT_NULL) IOObjectRelease(media_iter);
+    if (notify_port) IONotificationPortDestroy(notify_port);
     return NULL;
 }
 

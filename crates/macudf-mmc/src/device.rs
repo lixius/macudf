@@ -178,6 +178,8 @@ impl<T: ScsiTransport> MmcDrive<T> {
     fn wait_ready(&mut self, timeout_secs: u64) -> Result<()> {
         let max_iters = timeout_secs * 4;
         for _ in 0..max_iters {
+            // Lead-out / cache flush can take minutes without any WRITE: keep the Mac awake.
+            crate::power::note_write_activity();
             let cdb = cdb::cdb_test_unit_ready();
             let resp = self
                 .transport
@@ -350,6 +352,7 @@ impl<T: ScsiTransport> OpticalDevice for MmcDrive<T> {
         if data.is_empty() {
             return Ok(());
         }
+        crate::power::note_write_activity();
         if data.len() % SECTOR_SIZE != 0 {
             return Err(MmcError::InvalidArgument(format!(
                 "write data length {} is not a multiple of sector size {}",
@@ -385,6 +388,7 @@ impl<T: ScsiTransport> OpticalDevice for MmcDrive<T> {
     }
 
     fn synchronize_cache(&mut self) -> Result<()> {
+        crate::power::note_write_activity();
         // Use IMMED=1 + TEST UNIT READY polling to prevent USB-SATA bridge 30s bulk timeouts;
         // fall back to synchronous IMMED=0 only if a drive rejects IMMED=1.
         let cdb_immed = cdb::cdb_synchronize_cache(true);
@@ -416,6 +420,7 @@ impl<T: ScsiTransport> OpticalDevice for MmcDrive<T> {
     }
 
     fn close_track_or_session(&mut self, func: CloseFunction, track_num: u16) -> Result<()> {
+        crate::power::note_write_activity();
         // Use IMMED=1 + TEST UNIT READY polling to prevent USB-SATA bridge resets during 20-60s lead-out burns.
         let cdb_immed = cdb::cdb_close_track_session(func, track_num, true);
         match self.exec_checked(

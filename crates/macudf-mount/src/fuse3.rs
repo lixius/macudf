@@ -199,8 +199,38 @@ pub fn register_fskit_extension() -> Result<String> {
     Ok(combined)
 }
 
+/// FUSE callback context. The overlay lives in a detachable slot so that, when a wedged FUSE loop
+/// forces us to leak this (tiny) context to avoid a UAF, we can still drop our reference to the
+/// `OverlayFs` — which owns the exclusive SCSI handle and the tray lock. Leaking the whole overlay
+/// would keep the drive exclusively held and the tray locked until the daemon exits.
 struct FuseContext<D: OpticalDevice + Send + 'static> {
-    fs: Arc<Mutex<OverlayFs<D>>>,
+    slot: Mutex<Option<Arc<Mutex<OverlayFs<D>>>>>,
+}
+
+impl<D: OpticalDevice + Send + 'static> FuseContext<D> {
+    fn new(fs: Arc<Mutex<OverlayFs<D>>>) -> Self {
+        Self {
+            slot: Mutex::new(Some(fs)),
+        }
+    }
+
+    /// Clone the overlay handle for one callback; `None` once detached (callbacks then return EIO).
+    fn fs(&self) -> Option<Arc<Mutex<OverlayFs<D>>>> {
+        match self.slot.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    /// Drop our reference to the overlay so the device (exclusive access + tray lock) can be released
+    /// even if this context itself must stay alive for a stuck FUSE loop thread.
+    fn detach(&self) {
+        let taken = match self.slot.lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        };
+        drop(taken);
+    }
 }
 
 fn fill_stat(a: &VAttr, out: &mut MacUdfStat) {
@@ -239,7 +269,10 @@ unsafe extern "C" fn cb_getattr<D: OpticalDevice + Send + 'static>(
             return -22;
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(guard) = fs_arc.lock() else {
             return -5;
         };
         match guard.lookup_path(p) {
@@ -265,7 +298,10 @@ unsafe extern "C" fn cb_readdir<D: OpticalDevice + Send + 'static>(
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
         let entries = {
-            let Ok(guard) = c.fs.lock() else {
+            let Some(fs_arc) = c.fs() else {
+                return -5;
+            };
+            let Ok(guard) = fs_arc.lock() else {
                 return -5;
             };
             let ino = match guard.resolve_path_ino(p) {
@@ -316,7 +352,10 @@ unsafe extern "C" fn cb_read<D: OpticalDevice + Send + 'static>(
             return -22;
         }
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let ino = match guard.resolve_path_ino(p) {
@@ -357,7 +396,10 @@ unsafe extern "C" fn cb_write<D: OpticalDevice + Send + 'static>(
             unsafe { std::slice::from_raw_parts(buf, size) }
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let ino = match guard.resolve_path_ino(p) {
@@ -382,7 +424,10 @@ unsafe extern "C" fn cb_create<D: OpticalDevice + Send + 'static>(
             return -22;
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let (parent, name) = match guard.resolve_parent_and_name(p) {
@@ -407,7 +452,10 @@ unsafe extern "C" fn cb_mkdir<D: OpticalDevice + Send + 'static>(
             return -22;
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let (parent, name) = match guard.resolve_parent_and_name(p) {
@@ -431,7 +479,10 @@ unsafe extern "C" fn cb_unlink<D: OpticalDevice + Send + 'static>(
             return -22;
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let (parent, name) = match guard.resolve_parent_and_name(p) {
@@ -455,7 +506,10 @@ unsafe extern "C" fn cb_rmdir<D: OpticalDevice + Send + 'static>(
             return -22;
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let (parent, name) = match guard.resolve_parent_and_name(p) {
@@ -480,7 +534,10 @@ unsafe extern "C" fn cb_rename<D: OpticalDevice + Send + 'static>(
             return -22;
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let (sp, sn) = match guard.resolve_parent_and_name(src) {
@@ -512,7 +569,10 @@ unsafe extern "C" fn cb_truncate<D: OpticalDevice + Send + 'static>(
             return -22;
         }
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let ino = match guard.resolve_path_ino(p) {
@@ -537,7 +597,10 @@ unsafe extern "C" fn cb_utimens<D: OpticalDevice + Send + 'static>(
             return -22;
         };
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return -5;
         };
         let ino = match guard.resolve_path_ino(p) {
@@ -558,7 +621,10 @@ unsafe extern "C" fn cb_statfs<D: OpticalDevice + Send + 'static>(
 ) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return -5;
+        };
+        let Ok(guard) = fs_arc.lock() else {
             return -5;
         };
         let sf = guard.statfs();
@@ -580,7 +646,10 @@ unsafe extern "C" fn cb_open_write<D: OpticalDevice + Send + 'static>(
             return 0;
         }
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        let Ok(mut guard) = c.fs.lock() else {
+        let Some(fs_arc) = c.fs() else {
+            return 0;
+        };
+        let Ok(mut guard) = fs_arc.lock() else {
             return 0;
         };
         guard.inc_open_write_handles();
@@ -592,7 +661,7 @@ unsafe extern "C" fn cb_open_write<D: OpticalDevice + Send + 'static>(
 unsafe extern "C" fn cb_release_write<D: OpticalDevice + Send + 'static>(ctx: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let c = unsafe { &*(ctx as *const FuseContext<D>) };
-        if let Ok(mut guard) = c.fs.lock() {
+        if let Some(fs_arc) = c.fs() && let Ok(mut guard) = fs_arc.lock() {
             guard.dec_open_write_handles();
         }
     }));
@@ -628,7 +697,7 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
         let vol_c = CString::new(volname.replace(',', "_"))
             .map_err(|_| MountError::MountFailed("invalid volume name".into()))?;
 
-        let mut ctx_box = Box::new(FuseContext { fs });
+        let mut ctx_box = Box::new(FuseContext::new(fs));
         let ctx_ptr = (&mut *ctx_box) as *mut FuseContext<D> as *mut c_void;
 
         let callbacks = MacUdfFuseCallbacks {
@@ -688,7 +757,8 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
 
         // Wait until the FSKit mount actually attaches onto `mountpoint` (its st_dev differs from
         // its parent directory) so callers/Finder never accidentally write to the unmounted folder!
-        let deadline = Instant::now() + Duration::from_secs(6);
+        // FSKit can take well over 6s to attach (first mount after boot / extension cold start).
+        let deadline = Instant::now() + Duration::from_secs(20);
         let mut attached = false;
         while Instant::now() < deadline {
             if loop_exited.load(Ordering::SeqCst) {
@@ -721,11 +791,14 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
                     macudf_fuse3_destroy(sess_addr as *mut MacFuse3Session);
                 }
             } else {
-                // Keep ctx & session alive on rare stuck-mount fallback so background thread never UAFs
+                // Keep ctx & session alive on rare stuck-mount fallback so background thread never UAFs,
+                // but release the overlay (exclusive SCSI access + tray lock) so the caller can fall
+                // back to NFS / the user can still eject the disc.
+                ctx_box.detach();
                 std::mem::forget(ctx_box);
             }
             return Err(MountError::MountFailed(format!(
-                "macFUSE 5 (FSKit) did not finish attaching to {} within timeout",
+                "macFUSE 5 (FSKit) 未能在 20 秒内挂载到 {}",
                 mountpoint.display()
             )));
         }
@@ -814,6 +887,8 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
         } else if let Some(ctx) = self._ctx_box.take() {
             // Keep FuseContext alive if the FUSE loop thread did not exit in time so
             // subsequent callbacks on a wedged mount can never UAF `cb.ctx`!
+            // Still detach the overlay so the drive is not held exclusively forever.
+            ctx.detach();
             std::mem::forget(ctx);
         }
 

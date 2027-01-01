@@ -181,6 +181,9 @@ impl OpticalDevice for AnyDevice {
         }
     }
     fn read_sectors(&mut self, lba: u32, count: u16, buf: &mut [u8]) -> macudf_mmc::Result<()> {
+        if mount_cancelled() {
+            return Err(macudf_mmc::MmcError::Unsupported("disc read cancelled by user".into()));
+        }
         match self {
             #[cfg(target_os = "macos")]
             Self::Physical(d) => d.read_sectors(lba, count, buf),
@@ -366,6 +369,23 @@ struct DetectedBlankInfo {
     free_bytes: u64,
 }
 
+/// Set by `cancel_mount` / `eject_drive` to abort an in-flight disc read (`UdfVolume::open` can take
+/// minutes on discs with unreadable sectors). Checked before every sector read of the mount attempt
+/// and cleared when the attempt ends (`MountInProgressGuard`). Only ever set while no disc is mounted.
+static MOUNT_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn mount_cancelled() -> bool {
+    MOUNT_CANCEL.load(Ordering::SeqCst)
+}
+
+/// User-facing conclusion about the inserted (but not mounted) disc, shown on the drive card.
+#[derive(Clone)]
+struct MediaNote {
+    /// `foreign` | `read_error` | `mount_error` | `cancelled`
+    kind: &'static str,
+    message: String,
+}
+
 struct DaemonState {
     mount_root: PathBuf,
     staging_root: PathBuf,
@@ -382,6 +402,33 @@ struct DaemonState {
     mount_blocker: Option<Arc<OpticalMountBlocker>>,
     logs: VecDeque<String>,
     last_error: Option<String>,
+    /// Current step of an in-flight mount attempt (`checking` / `reading` / `mounting` / `cancelling`).
+    mount_phase: Option<&'static str>,
+    mount_phase_since: Option<Instant>,
+    /// macOS DiskArbitration still holds the media (its own `udf.util` probe): we cannot open it yet.
+    system_busy_since: Option<Instant>,
+    media_note: Option<MediaNote>,
+    /// Experimental fast takeover of newly inserted discs (see `macos_scsi.c` preclaim).
+    fast_takeover: bool,
+    /// After a *preclaimed* attempt did not end in a mount, the media is re-published by macOS
+    /// under a new signature; adopt it once instead of probing the same disc again.
+    preclaim_handback: Option<(u64, Instant, &'static str)>,
+}
+
+/// Records `preclaim_handback` when a preclaim-based auto-mount attempt ends without mounting.
+struct PreclaimHandback {
+    state: Arc<Mutex<DaemonState>>,
+    drive: u64,
+    active: bool,
+    kind: &'static str,
+}
+
+impl Drop for PreclaimHandback {
+    fn drop(&mut self) {
+        if self.active {
+            lock_state(&self.state).preclaim_handback = Some((self.drive, Instant::now(), self.kind));
+        }
+    }
 }
 
 struct MountInProgressGuard {
@@ -393,6 +440,9 @@ impl Drop for MountInProgressGuard {
     fn drop(&mut self) {
         let mut g = lock_state(&self.state);
         g.mount_in_progress = false;
+        g.mount_phase = None;
+        g.mount_phase_since = None;
+        MOUNT_CANCEL.store(false, Ordering::SeqCst);
         self.cv.notify_all();
     }
 }
@@ -459,11 +509,91 @@ impl Drop for ActiveOpGuard {
 impl DaemonState {
     fn log(&mut self, msg: impl Into<String>) {
         let m = msg.into();
+        let (date, time) = local_timestamp();
         eprintln!("[macudf-daemon] {m}");
+        append_log_file(&format!("{date} {time} {m}"));
         if self.logs.len() >= 50 {
             self.logs.pop_front();
         }
-        self.logs.push_back(m);
+        self.logs.push_back(format!("{time} {m}"));
+    }
+
+    fn set_phase(&mut self, phase: &'static str) {
+        if self.mount_phase != Some(phase) {
+            self.mount_phase = Some(phase);
+            self.mount_phase_since = Some(Instant::now());
+        }
+    }
+}
+
+#[repr(C)]
+struct LibcTm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    tm_year: i32,
+    tm_wday: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
+    tm_gmtoff: i64,
+    tm_zone: *const std::ffi::c_char,
+}
+
+unsafe extern "C" {
+    fn localtime_r(t: *const i64, out: *mut LibcTm) -> *mut LibcTm;
+}
+
+/// Local `(YYYY-MM-DD, HH:MM:SS)` without pulling in chrono/libc crates.
+fn local_timestamp() -> (String, String) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut tm = LibcTm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    let ok = unsafe { !localtime_r(&secs, &mut tm).is_null() };
+    if !ok {
+        return ("1970-01-01".into(), "00:00:00".into());
+    }
+    (
+        format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
+    )
+}
+
+/// `~/Library/Logs/MacUDF/daemon.log` (full history; the status JSON only carries the last 50 lines).
+fn daemon_log_path() -> Option<PathBuf> {
+    env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join("Library/Logs/MacUDF/daemon.log"))
+}
+
+fn append_log_file(line: &str) {
+    let Some(path) = daemon_log_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    // Simple size-based rotation: keep one previous 5 MB generation.
+    if fs::metadata(&path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+        let _ = fs::rename(&path, path.with_extension("log.1"));
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{line}");
     }
 }
 
@@ -810,6 +940,78 @@ impl JsonRequest {
     }
 }
 
+/// `kIOReturnBusy` on an unmounted disc almost always means macOS DiskArbitration is still running
+/// its own filesystem probe (`udf.util -p`), which can take minutes on discs with hard-to-read
+/// sectors. The auto-mount watcher retries by itself once the probe ends, so say that instead of
+/// suggesting `diskutil unmountDisk`.
+fn friendly_open_error(e: String) -> String {
+    if e.contains("kIOReturnBusy") {
+        "macOS 正在检查这张光盘（系统 UDF 探测遇到难读扇区时可能需要 1–3 分钟），检查结束后会自动挂载，请稍候…".into()
+    } else {
+        e
+    }
+}
+
+/// Eject through DiskArbitration (`diskutil eject`) with a bounded wait, for when we cannot get
+/// exclusive SCSI access ourselves.
+#[cfg(target_os = "macos")]
+fn diskutil_eject(bsd: &str) -> Result<(), String> {
+    let mut child = std::process::Command::new("/usr/sbin/diskutil")
+        .args(["eject", bsd])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法运行 diskutil: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => {
+                let mut err = String::new();
+                if let Some(mut s) = child.stderr.take() {
+                    let _ = s.read_to_string(&mut err);
+                }
+                let err = err.trim();
+                return Err(if err.is_empty() {
+                    "系统拒绝弹出".into()
+                } else {
+                    err.to_string()
+                });
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("系统弹出超时（光驱可能仍在读取难读扇区）".into());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// `1.5 MiB`-style size for user-facing log lines.
+fn human_bytes(b: u64) -> String {
+    let f = b as f64;
+    if b >= 1 << 30 {
+        format!("{:.2} GiB", f / (1u64 << 30) as f64)
+    } else if b >= 1 << 20 {
+        format!("{:.1} MiB", f / (1u64 << 20) as f64)
+    } else if b >= 1 << 10 {
+        format!("{:.1} KiB", f / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+/// Short Chinese backend name for logs (`Built-in NFSv3 (127.0.0.1:port)` -> `内置 NFSv3`).
+fn backend_label_zh(desc: &str) -> String {
+    if desc.contains("NFS") {
+        "内置 NFSv3".into()
+    } else {
+        desc.to_string()
+    }
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -839,19 +1041,25 @@ fn parse_backend_choice(s: Option<&str>) -> MountBackendChoice {
 /// Sanitize an untrusted disc volume label into a safe single directory component inside `mount_root`.
 /// Uses an explicit character whitelist (excluding `.`, `/`, `:`, control chars) so a malicious
 /// disc label can NEVER traverse paths (`..`) or impersonate a macOS bundle (`.app`, `.pkg`, etc.).
+///
+/// Only ASCII `[A-Za-z0-9_-]` is kept: macFUSE 5's FSKit backend fails to mount
+/// ("Unexpected Error" / `MFDaemon.MountError Code=1`) when the mountpoint path contains spaces
+/// or non-ASCII characters, e.g. a disc labelled `12 24 2026`. The real label is still passed as
+/// the volume name, so Finder keeps showing it unchanged.
 fn sanitize_mount_dir_name(label: &str) -> String {
-    let mut clean: String = label
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
+    let mut clean = String::new();
+    for c in label.trim().chars().take(64) {
+        let mapped = if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            c
+        } else {
+            '_'
+        };
+        // Collapse runs of replacement underscores ("12 24 2026" -> "12_24_2026").
+        if mapped == '_' && clean.ends_with('_') {
+            continue;
+        }
+        clean.push(mapped);
+    }
     clean = clean.trim().trim_matches('_').trim().to_string();
     if clean.is_empty() {
         "MacUDF_Disc".into()
@@ -982,8 +1190,31 @@ fn build_status_json(state: &mut DaemonState, drives_json: &str) -> String {
         None => "null".into(),
     };
 
+    let (mount_phase, mount_phase_secs) = match (state.mount_phase, state.mount_phase_since) {
+        (Some(p), since) => (
+            Some(p),
+            since.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+        ),
+        (None, _) => match state.system_busy_since {
+            Some(t) if state.active.is_none() => (Some("waiting_system"), t.elapsed().as_secs()),
+            _ => (None, 0),
+        },
+    };
+    let media_note_json = match &state.media_note {
+        Some(n) if state.active.is_none() => format!(
+            "{{\"kind\":{},\"message\":{}}}",
+            json_escape(n.kind),
+            json_escape(&n.message)
+        ),
+        _ => "null".into(),
+    };
+    let log_path_json = match daemon_log_path() {
+        Some(p) => json_escape(&p.to_string_lossy()),
+        None => "null".into(),
+    };
+
     format!(
-        "{{\"ok\":true,\"shutting_down\":{},\"shutdown_pending\":{},\"macfuse5_available\":{macfuse_available},\"macfuse5_state\":{},\"auto_mount\":{},\"detected_blank\":{blank_json},\"progress_phase\":{},\"progress_done\":{prog_done},\"progress_total\":{prog_total},\"drives\":{drives_json},\"active\":{active_json},\"last_error\":{},\"logs\":{logs_json}}}",
+        "{{\"ok\":true,\"shutting_down\":{},\"shutdown_pending\":{},\"macfuse5_available\":{macfuse_available},\"macfuse5_state\":{},\"auto_mount\":{},\"detected_blank\":{blank_json},\"progress_phase\":{},\"progress_done\":{prog_done},\"progress_total\":{prog_total},\"drives\":{drives_json},\"active\":{active_json},\"last_error\":{},\"mount_phase\":{},\"mount_phase_secs\":{mount_phase_secs},\"mount_in_progress\":{},\"media_note\":{media_note_json},\"log_path\":{log_path_json},\"preventing_sleep\":{},\"fast_takeover\":{},\"logs\":{logs_json}}}",
         state.shutting_down,
         state.shutdown_pending > 0,
         json_escape(mf_state.as_str()),
@@ -992,7 +1223,14 @@ fn build_status_json(state: &mut DaemonState, drives_json: &str) -> String {
         match &state.last_error {
             Some(e) => json_escape(e),
             None => "null".into(),
-        }
+        },
+        match mount_phase {
+            Some(p) => json_escape(p),
+            None => "null".into(),
+        },
+        state.mount_in_progress,
+        macudf_mmc::power::is_preventing_sleep(),
+        state.fast_takeover,
     )
 }
 
@@ -1345,7 +1583,7 @@ fn handle_command(
                             json_escape(&disc_status)
                         )
                     }
-                    Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string())),
+                    Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json_escape(&friendly_open_error(e.to_string()))),
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -1353,6 +1591,163 @@ fn handle_command(
                 let _ = idx;
                 "{\"ok\":false,\"error\":\"unsupported platform\"}".into()
             }
+        }
+        "eject_drive" => {
+            // Eject (or open the tray) while NO disc is mounted by us: unreadable / foreign / blank
+            // discs, failed mounts, or an empty drive. Mounted discs must go through `unmount`
+            // so pending changes are synced first.
+            let idx = req.get_u64("drive_index").unwrap_or(0) as usize;
+            #[cfg(target_os = "macos")]
+            {
+                {
+                    let mut guard = lock_state(state_arc);
+                    if guard.shutting_down {
+                        return "{\"ok\":false,\"error\":\"Daemon is shutting down\"}".into();
+                    }
+                    if guard.active.is_some() {
+                        return "{\"ok\":false,\"error\":\"光盘已挂载，请使用「弹出」以先同步再弹出\"}".into();
+                    }
+                    if guard.mount_in_progress {
+                        // Abort the in-flight read first; the current SCSI command (and the drive's own
+                        // retries) cannot be interrupted, so wait for the attempt to wind down.
+                        MOUNT_CANCEL.store(true, Ordering::SeqCst);
+                        guard.set_phase("cancelling");
+                        guard.log("正在取消读取以弹出光盘…");
+                        let deadline = Instant::now() + Duration::from_secs(120);
+                        while guard.mount_in_progress && Instant::now() < deadline {
+                            guard = sync_cv
+                                .wait_timeout(guard, Duration::from_millis(500))
+                                .map(|(g, _)| g)
+                                .unwrap_or_else(|e| e.into_inner().0);
+                        }
+                        if guard.mount_in_progress {
+                            return "{\"ok\":false,\"error\":\"光驱仍在重试读取当前扇区，暂时无法弹出，请稍后再试\"}".into();
+                        }
+                        if guard.active.is_some() {
+                            return "{\"ok\":false,\"error\":\"光盘刚刚完成挂载，请使用「弹出」以先同步再弹出\"}".into();
+                        }
+                    }
+                    if guard.hardware_ops > 0 {
+                        return "{\"ok\":false,\"error\":\"光驱正忙，请稍后再弹出\"}".into();
+                    }
+                    guard.hardware_ops += 1;
+                }
+                let _eject_guard = ActiveOpGuard::new(
+                    Arc::clone(state_arc),
+                    Arc::clone(sync_cv),
+                    false,
+                    false,
+                    true,
+                );
+                let drives = match list_drives() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()));
+                    }
+                };
+                let Some(d) = drives.get(idx) else {
+                    return "{\"ok\":false,\"error\":\"No optical drive found\"}".into();
+                };
+                let result: Result<(), String> =
+                    match MacOpticalTransport::open_drive(d.registry_entry_id, true) {
+                        // Direct MMC eject: also unlocks a tray left locked by an earlier failed mount.
+                        Ok(mut drv) => drv.eject().map_err(|e| e.to_string()),
+                        // macOS still holds the media (its own `udf.util` probe): ask DiskArbitration
+                        // to eject; if DA cannot either (it often refuses mid-probe), keep retrying
+                        // exclusive access until the probe lets go, then eject directly. We hold
+                        // `hardware_ops`, so the auto-mount watcher will not grab the disc meanwhile.
+                        Err(open_err) => {
+                            let da = match d.bsd_name.as_deref() {
+                                Some(bsd) => diskutil_eject(bsd),
+                                None => Err("no BSD node".into()),
+                            };
+                            match da {
+                                Ok(()) => Ok(()),
+                                Err(da_err) => {
+                                    lock_state(state_arc)
+                                        .log("macOS 仍在检查光盘，等待检查结束后立即弹出…");
+                                    let deadline = Instant::now() + Duration::from_secs(170);
+                                    let mut last = friendly_open_error(open_err.to_string());
+                                    loop {
+                                        if Instant::now() >= deadline {
+                                            break Err(format!("{last}（系统弹出: {da_err}）"));
+                                        }
+                                        thread::sleep(Duration::from_secs(1));
+                                        match MacOpticalTransport::open_drive(d.registry_entry_id, true) {
+                                            Ok(mut drv) => break drv.eject().map_err(|e| e.to_string()),
+                                            Err(e) => last = friendly_open_error(e.to_string()),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                let mut guard = lock_state(state_arc);
+                match result {
+                    Ok(()) => {
+                        guard.last_media_sig = None;
+                        guard.detected_blank = None;
+                        guard.last_error = None;
+                        guard.media_note = None;
+                        guard.system_busy_since = None;
+                        if guard.fast_takeover {
+                            macudf_mmc::preclaim_arm(d.registry_entry_id);
+                        }
+                        if let Some(ref b) = guard.mount_blocker {
+                            b.clear_allowlist();
+                        }
+                        guard.log("已弹出光盘");
+                        drop(guard);
+                        build_status_for_state(state_arc)
+                    }
+                    Err(e) => {
+                        let msg = format!("弹出失败: {e}");
+                        guard.last_error = Some(msg.clone());
+                        guard.log(msg.clone());
+                        format!("{{\"ok\":false,\"error\":{}}}", json_escape(&msg))
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = idx;
+                "{\"ok\":false,\"error\":\"unsupported platform\"}".into()
+            }
+        }
+        "set_fast_takeover" => {
+            let enabled = req.get_bool("enabled").unwrap_or(false);
+            {
+                let mut guard = lock_state(state_arc);
+                guard.fast_takeover = enabled;
+                guard.log(if enabled {
+                    "已开启快速接管新插入的光盘（实验性）"
+                } else {
+                    "已关闭快速接管新插入的光盘"
+                });
+            }
+            #[cfg(target_os = "macos")]
+            {
+                macudf_mmc::preclaim_set_enabled(enabled);
+                if enabled {
+                    if let Ok(drives) = list_drives() {
+                        for d in drives.iter().filter(|d| !d.has_media) {
+                            macudf_mmc::preclaim_arm(d.registry_entry_id);
+                        }
+                    }
+                }
+            }
+            build_status_for_state(state_arc)
+        }
+        "cancel_mount" => {
+            let mut guard = lock_state(state_arc);
+            if !guard.mount_in_progress || guard.active.is_some() {
+                return "{\"ok\":false,\"error\":\"当前没有正在进行的光盘读取\"}".into();
+            }
+            MOUNT_CANCEL.store(true, Ordering::SeqCst);
+            guard.set_phase("cancelling");
+            guard.log("用户请求取消读取光盘（光驱完成当前扇区后停止）");
+            drop(guard);
+            build_status_for_state(state_arc)
         }
         "set_auto_mount" => {
             let enabled = req.get_bool("enabled").unwrap_or(true);
@@ -1421,13 +1816,13 @@ fn handle_command(
                         guard.last_error = None;
                         guard.detected_blank = None;
                         guard.last_media_sig = None;
-                        guard.log(format!("Formatted blank disc as UDF 2.01 '{label}'"));
+                        guard.log(format!("已将空白盘初始化为 UDF 2.01（卷标「{label}」）"));
                         "{\"ok\":true}".into()
                     }
                     Err(e) => {
                         let mut guard = lock_state(state_arc);
                         guard.last_error = Some(e.to_string());
-                        guard.log(format!("Format failed: {e}"));
+                        guard.log(format!("初始化空白盘失败: {e}"));
                         format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))
                     }
                 }
@@ -1452,6 +1847,8 @@ fn handle_command(
                     return "{\"ok\":false,\"error\":\"A disc is already mounted or busy\"}".into();
                 }
                 guard.mount_in_progress = true;
+                guard.media_note = None;
+                guard.set_phase("checking");
                 (
                     guard.mount_root.clone(),
                     guard.staging_root.clone(),
@@ -1533,21 +1930,50 @@ fn handle_command(
             let (mut dev, drive_name, media_profile, physical_entry_id) = match open_res {
                 Ok(v) => v,
                 Err(e) => {
+                    let e = friendly_open_error(e);
                     let mut guard = lock_state(state_arc);
                     guard.last_error = Some(e.clone());
-                    guard.log(format!("Open failed: {e}"));
+                    guard.log(format!("打开光驱失败: {e}"));
                     return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e));
                 }
             };
             dev.set_progress(Some(progress));
 
+            lock_state(state_arc).set_phase("reading");
             let vol = match UdfVolume::open(dev) {
-                Ok(v) => v,
+                Ok(v) if !mount_cancelled() => v,
+                Ok(_) => {
+                    let mut guard = lock_state(state_arc);
+                    let msg = "已取消读取光盘。可点击「挂载」重试，或直接弹出。";
+                    guard.media_note = Some(MediaNote { kind: "cancelled", message: msg.into() });
+                    guard.log("已取消读取光盘");
+                    return format!("{{\"ok\":false,\"error\":{}}}", json_escape(msg));
+                }
                 Err(e) => {
                     let mut guard = lock_state(state_arc);
-                    guard.last_error = Some(e.to_string());
-                    guard.log(format!("UDF open failed: {e}"));
-                    return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()));
+                    if mount_cancelled() {
+                        let msg = "已取消读取光盘。可点击「挂载」重试，或直接弹出。";
+                        guard.media_note =
+                            Some(MediaNote { kind: "cancelled", message: msg.into() });
+                        guard.log("已取消读取光盘");
+                        return format!("{{\"ok\":false,\"error\":{}}}", json_escape(msg));
+                    }
+                    let msg = if matches!(e, macudf_udf::UdfError::Mmc(_)) {
+                        format!("光盘读取失败，可能存在无法读取的扇区或光驱异常（{e}）")
+                    } else {
+                        format!("这不是 MacUDF 可写入的 UDF 光盘（{e}）")
+                    };
+                    guard.media_note = Some(MediaNote {
+                        kind: if matches!(e, macudf_udf::UdfError::Mmc(_)) {
+                            "read_error"
+                        } else {
+                            "foreign"
+                        },
+                        message: msg.clone(),
+                    });
+                    guard.last_error = Some(msg.clone());
+                    guard.log(format!("读取光盘卷结构失败: {e}"));
+                    return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&msg));
                 }
             };
 
@@ -1570,7 +1996,8 @@ fn handle_command(
             let mp = pick_fresh_mountpoint(&mount_root, &label);
             let fs_arc = Arc::new(Mutex::new(overlay));
 
-            match MountedVolume::mount(fs_arc, &mp, &label, choice) {
+            lock_state(state_arc).set_phase("mounting");
+            match MountedVolume::mount(Arc::clone(&fs_arc), &mp, &label, choice) {
                 Ok(mounted) => {
                     let backend_desc = mounted.backend().to_string();
                     let fb = mounted.fallback_reason().map(|s| s.to_string());
@@ -1583,13 +2010,14 @@ fn handle_command(
                         }
                         guard.last_error = None;
                         guard.detected_blank = None;
+                        guard.media_note = None;
                         guard.log(format!(
-                            "Mounted '{}' at {} via {}{}",
+                            "已挂载「{}」（{}）-> {}{}",
                             label,
+                            backend_label_zh(&backend_desc),
                             mp.display(),
-                            backend_desc,
                             fb.as_deref()
-                                .map(|r| format!(" (fallback: {r})"))
+                                .map(|r| format!("（macFUSE 未能挂载，已改用内置 NFSv3：{r}）"))
                                 .unwrap_or_default()
                         ));
                         if recovered_vat {
@@ -1621,9 +2049,18 @@ fn handle_command(
                     build_status_for_state(state_arc)
                 }
                 Err(e) => {
+                    // Unlock the tray and release exclusive SCSI access before reporting failure.
+                    if let Ok(mut fsg) = fs_arc.lock() {
+                        fsg.set_prevent_medium_removal(false);
+                    }
+                    drop(fs_arc);
                     let mut guard = lock_state(state_arc);
+                    guard.media_note = Some(MediaNote {
+                        kind: "mount_error",
+                        message: format!("光盘已读取，但挂载失败：{e}"),
+                    });
                     guard.last_error = Some(e.to_string());
-                    guard.log(format!("Mount failed: {e}"));
+                    guard.log(format!("挂载失败: {e}"));
                     format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e.to_string()))
                 }
             }
@@ -1666,11 +2103,14 @@ fn handle_command(
                         guard.last_error = None;
                         if rep.ops_committed > 0 {
                             guard.log(format!(
-                                "Synced {} op(s), {} bytes -> VAT LBA {:?}, NWA {}",
-                                rep.ops_committed, rep.bytes_written, rep.new_vat_lba, rep.new_nwa
+                                "已刻录 {} 项变更（{}），VAT 位于扇区 {:?}，下一可写扇区 {}",
+                                rep.ops_committed,
+                                human_bytes(rep.bytes_written as u64),
+                                rep.new_vat_lba,
+                                rep.new_nwa
                             ));
                         } else {
-                            guard.log("Already up to date (nothing to sync)");
+                            guard.log("光盘已是最新，无需刻录");
                         }
                     }
                     build_status_for_state(state_arc)
@@ -1678,7 +2118,7 @@ fn handle_command(
                 Err(e) => {
                     let mut guard = lock_state(state_arc);
                     guard.last_error = Some(e.clone());
-                    guard.log(format!("Sync failed: {e}"));
+                    guard.log(format!("刻录同步失败: {e}"));
                     format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e))
                 }
             }
@@ -1693,9 +2133,9 @@ fn handle_command(
                     act.auto_sync_next_retry = None;
                     act.auto_sync_paused = false;
                     guard.log(if secs == 0 {
-                        "Auto-sync set to manual only".into()
+                        "自动刻录已设为仅手动".into()
                     } else {
-                        format!("Auto-sync idle delay set to {secs}s")
+                        format!("自动刻录间隔已设为停止写入 {secs} 秒后")
                     });
                 }
             }
@@ -2022,7 +2462,7 @@ fn handle_command(
                 if let Some(e) = err_out {
                     guard.last_error = Some(e.clone());
                     guard.log(format!(
-                        "Data synced cleanly, but eject/close reported warning: {e}"
+                        "数据已安全写入，但弹出/关闭会话时出现警告: {e}"
                     ));
                     return format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e));
                 }
@@ -2040,7 +2480,11 @@ fn handle_command(
                 } else {
                     guard.last_error = None;
                     guard.log(if sync_first {
-                        format!("Unmounted cleanly (close_session={close_session}, eject={eject})")
+                        format!(
+                            "已安全{}{}",
+                            if eject { "弹出光盘" } else { "卸载光盘" },
+                            if close_session { "（已关闭会话）" } else { "" }
+                        )
                     } else {
                         "已强制卸载（跳过同步，未刻录的暂存文件已保留在本机目录）".into()
                     });
@@ -2122,7 +2566,7 @@ fn handle_client(
             Err(_) => {
                 let mut g = lock_state(&state_arc);
                 g.last_error = Some("后台引擎处理请求时发生内部异常，已拦截保护状态".into());
-                g.log("CRITICAL: recovered panic in client command handler");
+                g.log("严重：处理请求时发生内部异常，已自动恢复");
                 "{\"ok\":false,\"error\":\"Internal daemon error (recovered safely)\"}".into()
             }
         };
@@ -2176,11 +2620,17 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
         mount_blocker,
         logs: VecDeque::new(),
         last_error: None,
+        mount_phase: None,
+        mount_phase_since: None,
+        system_busy_since: None,
+        media_note: None,
+        fast_takeover: false,
+        preclaim_handback: None,
     };
     init_state.log(format!(
-        "Daemon listening on {} (macFUSE 5 available: {})",
+        "后台引擎已启动（{}；macFUSE 5 {}）",
         socket_path.display(),
-        MountedVolume::<AnyDevice>::is_macfuse5_installed()
+        if MountedVolume::<AnyDevice>::is_macfuse5_installed() { "可用" } else { "不可用" }
     ));
     let state_arc = Arc::new(Mutex::new(init_state));
 
@@ -2262,8 +2712,10 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                 if rep.ops_committed > 0 {
                                     guard.last_error = None;
                                     guard.log(format!(
-                                        "Auto-synced {} op(s), {} bytes -> VAT LBA {:?}",
-                                        rep.ops_committed, rep.bytes_written, rep.new_vat_lba
+                                        "自动刻录 {} 项变更（{}），VAT 位于扇区 {:?}",
+                                        rep.ops_committed,
+                                        human_bytes(rep.bytes_written as u64),
+                                        rep.new_vat_lba
                                     ));
                                 }
                             }
@@ -2287,12 +2739,12 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                 guard.last_error = Some(e.clone());
                                 if paused {
                                     guard.log(format!(
-                                        "Auto-sync 连续失败 {failures} 次（{e}），已暂停自动同步以保护光盘，请检查后手动同步或强制卸载"
+                                        "自动刻录连续失败 {failures} 次（{e}），已暂停自动同步以保护光盘，请检查后手动同步或强制卸载"
                                     ));
                                 } else {
                                     let next_s = if failures == 1 { 30 } else { 60 };
                                     guard.log(format!(
-                                        "Auto-sync error (#{failures}): {e}（{next_s} 秒后退避重试）"
+                                        "自动刻录失败（第 {failures} 次）: {e}（{next_s} 秒后重试）"
                                     ));
                                 }
                             }
@@ -2382,6 +2834,8 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                 if g.active.is_none() && !g.mount_in_progress {
                                     g.last_media_sig = None;
                                     g.detected_blank = None;
+                                    g.media_note = None;
+                                    g.system_busy_since = None;
                                     if let Some(ref b) = blocker {
                                         b.clear_allowlist();
                                     }
@@ -2390,11 +2844,49 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                             return;
                         };
 
-                        let sig = format!(
-                            "{:x}:{}",
-                            d.registry_entry_id,
-                            d.bsd_name.as_deref().unwrap_or("raw")
-                        );
+                        // Fast takeover parked an exclusive handle for a just-inserted disc: treat
+                        // it as a brand-new medium (its IOMedia/BSD node is gone while we hold it).
+                        let pre_gen = macudf_mmc::preclaim_pending(d.registry_entry_id);
+                        let sig = match pre_gen {
+                            Some(g) => format!("{:x}:preclaim:{g}", d.registry_entry_id),
+                            None => format!(
+                                "{:x}:{}",
+                                d.registry_entry_id,
+                                d.bsd_name.as_deref().unwrap_or("raw")
+                            ),
+                        };
+                        if pre_gen.is_some() && !auto_mount {
+                            // Auto-mount was switched off meanwhile: give the disc back to macOS.
+                            drop(MacOpticalTransport::open_drive(d.registry_entry_id, false));
+                            return;
+                        }
+                        // A preclaimed attempt already handled this disc; macOS re-published it under
+                        // a new BSD signature once we released it. Adopt it instead of re-reading.
+                        if pre_gen.is_none() && d.bsd_name.is_some() {
+                            let handback = {
+                                let mut g = lock_state(&state_sync);
+                                match g.preclaim_handback {
+                                    Some((drive, at, kind))
+                                        if drive == d.registry_entry_id
+                                            && at.elapsed() < Duration::from_secs(180)
+                                            && prev_sig.as_deref() != Some(sig.as_str()) =>
+                                    {
+                                        g.preclaim_handback = None;
+                                        g.last_media_sig = Some(sig.clone());
+                                        Some(kind)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(kind) = handback {
+                                if kind == "foreign" {
+                                    if let (Some(b), Some(bsd)) = (&blocker, &d.bsd_name) {
+                                        b.allow_and_mount_bsd(bsd);
+                                    }
+                                }
+                                return;
+                            }
+                        }
                         if !auto_mount {
                             if !d.has_media
                                 && d.bsd_name.is_none()
@@ -2404,6 +2896,8 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                 if g.active.is_none() && !g.mount_in_progress {
                                     g.last_media_sig = None;
                                     g.detected_blank = None;
+                                    g.media_note = None;
+                                    g.system_busy_since = None;
                                     if let Some(ref b) = blocker {
                                         b.clear_allowlist();
                                     }
@@ -2430,6 +2924,14 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                             let mut g = lock_state(&state_sync);
                             g.last_media_sig = Some(sig);
                             g.detected_blank = None;
+                            g.system_busy_since = None;
+                            g.media_note = Some(MediaNote {
+                                kind: "foreign",
+                                message: format!(
+                                    "这是 {} 格式的光盘，已由 macOS 直接打开（可在访达中查看）。",
+                                    d.volume_kind.as_deref().unwrap_or("其他")
+                                ),
+                            });
                             return;
                         }
 
@@ -2452,141 +2954,223 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                         };
 
                         if need_probe {
-                            if let Ok(mut drv) =
-                                MacOpticalTransport::open_drive(d.registry_entry_id, true)
-                            {
-                                if drv.test_unit_ready().is_ok() {
-                                    lock_state(&state_sync).last_media_sig = Some(sig);
-                                    let prof = drv
-                                        .get_configuration()
-                                        .map(|c| c.current_profile.to_string())
-                                        .unwrap_or_else(|_| "Optical".into());
-                                    let is_blank = drv
-                                        .read_disc_info()
-                                        .map(|i| i.disc_status == macudf_mmc::DiscStatus::Empty)
-                                        .unwrap_or(false);
-                                    if is_blank {
-                                        let free = drv
-                                            .active_track_info()
-                                            .map(|t| t.free_blocks as u64 * SECTOR_SIZE as u64)
-                                            .unwrap_or(0);
+                            let via_preclaim = pre_gen.is_some();
+                            let mut handback = PreclaimHandback {
+                                state: Arc::clone(&state_sync),
+                                drive: d.registry_entry_id,
+                                active: via_preclaim,
+                                kind: "other",
+                            };
+                            let open_res =
+                                MacOpticalTransport::open_drive(d.registry_entry_id, true);
+                            let mut drv = match open_res {
+                                Ok(drv) => {
+                                    let mut g = lock_state(&state_sync);
+                                    g.system_busy_since = None;
+                                    g.media_note = None;
+                                    g.set_phase("checking");
+                                    drv
+                                }
+                                Err(e) => {
+                                    // macOS DiskArbitration (its own `udf.util` probe) still holds the
+                                    // media: surface "waiting for macOS" and retry on the next tick.
+                                    if d.has_media && e.to_string().contains("kIOReturnBusy") {
                                         let mut g = lock_state(&state_sync);
-                                        g.detected_blank = Some(DetectedBlankInfo {
-                                            profile: prof.clone(),
-                                            free_bytes: free,
-                                        });
-                                        g.log(format!("检测到空白盘 ({prof})，等待确认初始化"));
-                                    } else {
-                                        drv.set_progress(Some(progress));
-                                        let name = format!("{} {}", d.vendor, d.product)
-                                            .trim()
-                                            .to_string();
-                                        match UdfVolume::open(AnyDevice::Physical(drv)) {
-                                            Ok(vol) => {
-                                                if let Ok(mut overlay) =
-                                                    OverlayFs::open_persistent(vol, &staging_root)
-                                                {
-                                                    overlay.set_prevent_medium_removal(true);
-                                                    let recovered_vat = overlay
-                                                        .volume_info()
-                                                        .recovered_from_interrupted_burn;
-                                                    let recovered_pending =
-                                                        overlay.recovered_pending_count();
-                                                    let journal_mismatch =
-                                                        overlay.journal_mismatch();
-                                                    let label =
-                                                        overlay.volume_info().label.clone();
-                                                    let init_snap =
-                                                        CachedMountSnapshot::from_overlay(&overlay);
-                                                    let mp =
-                                                        pick_fresh_mountpoint(&mount_root, &label);
-                                                    let fs_arc = Arc::new(Mutex::new(overlay));
-                                                    match MountedVolume::mount(
-                                                        fs_arc,
-                                                        &mp,
-                                                        &label,
-                                                        MountBackendChoice::Auto,
-                                                    ) {
-                                                        Ok(mounted) => {
-                                                            let bdesc =
-                                                                mounted.backend().to_string();
-                                                            let mut g = lock_state(&state_sync);
-                                                            if g.active.is_some()
-                                                                || g.shutting_down
-                                                            {
-                                                                let mut m = mounted;
-                                                                let _ = m.unmount();
-                                                            } else {
-                                                                g.detected_blank = None;
-                                                                g.last_error = None;
-                                                                g.log(format!(
-                                                                    "插盘自动挂载 '{}' ({bdesc}) -> {}",
-                                                                    label,
-                                                                    mp.display()
-                                                                ));
-                                                                if recovered_vat {
-                                                                    g.log("警告：检测到上次刻录中断，已回滚到上一个完整 VAT 快照并以只读模式挂载以保护数据");
-                                                                }
-                                                                if journal_mismatch {
-                                                                    g.log("警告：检测到残留暂存清单与光盘 VAT 状态不一致（可能已在其他设备修改），已保留原暂存文件且未自动恢复");
-                                                                }
-                                                                if recovered_pending > 0 {
-                                                                    g.log(format!(
-                                                                        "已从上次未完成会话恢复 {recovered_pending} 项待刻录变更（已暂停自动同步，请确认后点击立即同步）"
-                                                                    ));
-                                                                }
-                                                                g.active = Some(ActiveMountState {
-                                                                    mounted,
-                                                                    drive_name: if name.is_empty() {
-                                                                        "Optical Drive".into()
-                                                                    } else {
-                                                                        name
-                                                                    },
-                                                                    media_profile: prof,
-                                                                    physical_entry_id: Some(
-                                                                        d.registry_entry_id,
-                                                                    ),
-                                                                    disconnect_warned: false,
-                                                                    auto_sync_secs: 15,
-                                                                    auto_sync_failures: 0,
-                                                                    auto_sync_next_retry: None,
-                                                                    auto_sync_paused: false,
-                                                                    is_syncing: false,
-                                                                    is_unmounting: false,
-                                                                    cached_snapshot: init_snap,
-                                                                });
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            let mut g = lock_state(&state_sync);
-                                                            g.last_error = Some(e.to_string());
-                                                            g.log(format!("自动挂载失败: {e}"));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Err(e) => {
-                                                // Not a UDF volume we manage: `drv` was already dropped,
-                                                // releasing exclusive SCSI access. Hand back to macOS DA!
-                                                let mut g = lock_state(&state_sync);
-                                                g.log(format!(
-                                                    "光盘非可管理的 UDF 卷 ({e})，交还 macOS 系统挂载"
-                                                ));
-                                                if let (Some(b), Some(bsd)) =
-                                                    (&blocker, &d.bsd_name)
-                                                {
-                                                    b.allow_and_mount_bsd(bsd);
-                                                }
-                                            }
+                                        if g.system_busy_since.is_none() {
+                                            g.system_busy_since = Some(Instant::now());
+                                            g.log("macOS 正在检查光盘，等待检查结束后自动挂载…");
                                         }
                                     }
-                                } else {
+                                    return;
+                                }
+                            };
+                            if drv.test_unit_ready().is_ok() {
+                                lock_state(&state_sync).last_media_sig = Some(sig);
+                                let prof = drv
+                                    .get_configuration()
+                                    .map(|c| c.current_profile.to_string())
+                                    .unwrap_or_else(|_| "Optical".into());
+                                let is_blank = drv
+                                    .read_disc_info()
+                                    .map(|i| i.disc_status == macudf_mmc::DiscStatus::Empty)
+                                    .unwrap_or(false);
+                                if is_blank {
+                                    let free = drv
+                                        .active_track_info()
+                                        .map(|t| t.free_blocks as u64 * SECTOR_SIZE as u64)
+                                        .unwrap_or(0);
                                     let mut g = lock_state(&state_sync);
-                                    g.last_media_sig = None;
-                                    g.detected_blank = None;
-                                    if let Some(ref b) = blocker {
-                                        b.clear_allowlist();
+                                    g.detected_blank = Some(DetectedBlankInfo {
+                                        profile: prof.clone(),
+                                        free_bytes: free,
+                                    });
+                                    g.log(format!("检测到空白盘 ({prof})，等待确认初始化"));
+                                    handback.kind = "blank";
+                                    return;
+                                }
+                                drv.set_progress(Some(progress));
+                                let name =
+                                    format!("{} {}", d.vendor, d.product).trim().to_string();
+                                lock_state(&state_sync).set_phase("reading");
+                                let vol = match UdfVolume::open(AnyDevice::Physical(drv)) {
+                                    Ok(vol) => vol,
+                                    Err(e) => {
+                                        // `drv` was dropped inside `open`, releasing exclusive access.
+                                        let mut g = lock_state(&state_sync);
+                                        if mount_cancelled() {
+                                            g.media_note = Some(MediaNote {
+                                                kind: "cancelled",
+                                                message: "已取消读取光盘。可点击「挂载」重试，或直接弹出。"
+                                                    .into(),
+                                            });
+                                            g.log("已取消读取光盘");
+                                            return;
+                                        }
+                                        let read_failure = matches!(e, macudf_udf::UdfError::Mmc(_));
+                                        handback.kind = if read_failure { "read_error" } else { "foreign" };
+                                        g.media_note = Some(if read_failure {
+                                            MediaNote {
+                                                kind: "read_error",
+                                                message: format!(
+                                                    "光盘读取失败，可能存在无法读取的扇区或光驱异常。可重试或弹出后清洁光盘。（{e}）"
+                                                ),
+                                            }
+                                        } else {
+                                            MediaNote {
+                                                kind: "foreign",
+                                                message: "这不是 MacUDF 可写入的 UDF 光盘，已交给 macOS 以只读方式打开（若能识别会出现在访达中）。"
+                                                    .into(),
+                                            }
+                                        });
+                                        g.log(format!(
+                                            "光盘非可管理的 UDF 卷 ({e})，交还 macOS 系统挂载"
+                                        ));
+                                        drop(g);
+                                        // Hand back to macOS DA so ISO-9660 / audio / foreign discs still open.
+                                        if let (Some(b), Some(bsd)) = (&blocker, &d.bsd_name) {
+                                            b.allow_and_mount_bsd(bsd);
+                                        }
+                                        return;
                                     }
+                                };
+                                if mount_cancelled() {
+                                    let mut g = lock_state(&state_sync);
+                                    g.media_note = Some(MediaNote {
+                                        kind: "cancelled",
+                                        message: "已取消读取光盘。可点击「挂载」重试，或直接弹出。".into(),
+                                    });
+                                    g.log("已取消读取光盘");
+                                    return;
+                                }
+                                let mut overlay =
+                                    match OverlayFs::open_persistent(vol, &staging_root) {
+                                        Ok(o) => o,
+                                        Err(e) => {
+                                            let mut g = lock_state(&state_sync);
+                                            let msg = format!("打开本机暂存区失败: {e}");
+                                            g.media_note = Some(MediaNote {
+                                                kind: "mount_error",
+                                                message: msg.clone(),
+                                            });
+                                            g.last_error = Some(msg.clone());
+                                            g.log(format!("自动挂载失败: {msg}"));
+                                            return;
+                                        }
+                                    };
+                                overlay.set_prevent_medium_removal(true);
+                                let recovered_vat =
+                                    overlay.volume_info().recovered_from_interrupted_burn;
+                                let recovered_pending = overlay.recovered_pending_count();
+                                let journal_mismatch = overlay.journal_mismatch();
+                                let label = overlay.volume_info().label.clone();
+                                let init_snap = CachedMountSnapshot::from_overlay(&overlay);
+                                let mp = pick_fresh_mountpoint(&mount_root, &label);
+                                let fs_arc = Arc::new(Mutex::new(overlay));
+                                lock_state(&state_sync).set_phase("mounting");
+                                match MountedVolume::mount(
+                                    Arc::clone(&fs_arc),
+                                    &mp,
+                                    &label,
+                                    MountBackendChoice::Auto,
+                                ) {
+                                    Ok(mounted) => {
+                                        let bdesc = mounted.backend().to_string();
+                                        let mut g = lock_state(&state_sync);
+                                        if g.active.is_some() || g.shutting_down {
+                                            let mut m = mounted;
+                                            let _ = m.unmount();
+                                        } else {
+                                            handback.active = false;
+                                            g.detected_blank = None;
+                                            g.last_error = None;
+                                            g.media_note = None;
+                                            g.log(format!(
+                                                "插盘自动挂载「{}」（{}）{} -> {}",
+                                                label,
+                                                backend_label_zh(&bdesc),
+                                                if via_preclaim { "（快速接管）" } else { "" },
+                                                mp.display()
+                                            ));
+                                            if recovered_vat {
+                                                g.log("警告：检测到上次刻录中断，已回滚到上一个完整 VAT 快照并以只读模式挂载以保护数据");
+                                            }
+                                            if journal_mismatch {
+                                                g.log("警告：检测到残留暂存清单与光盘 VAT 状态不一致（可能已在其他设备修改），已保留原暂存文件且未自动恢复");
+                                            }
+                                            if recovered_pending > 0 {
+                                                g.log(format!(
+                                                    "已从上次未完成会话恢复 {recovered_pending} 项待刻录变更（已暂停自动同步，请确认后点击立即同步）"
+                                                ));
+                                            }
+                                            g.active = Some(ActiveMountState {
+                                                mounted,
+                                                drive_name: if name.is_empty() {
+                                                    "Optical Drive".into()
+                                                } else {
+                                                    name
+                                                },
+                                                media_profile: prof,
+                                                physical_entry_id: Some(d.registry_entry_id),
+                                                disconnect_warned: false,
+                                                auto_sync_secs: 15,
+                                                auto_sync_failures: 0,
+                                                auto_sync_next_retry: None,
+                                                auto_sync_paused: false,
+                                                is_syncing: false,
+                                                is_unmounting: false,
+                                                cached_snapshot: init_snap,
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        // Unlock the tray we locked above, then drop our
+                                        // overlay so exclusive SCSI access is released.
+                                        if let Ok(mut fsg) = fs_arc.lock() {
+                                            fsg.set_prevent_medium_removal(false);
+                                        }
+                                        drop(fs_arc);
+                                        let mut g = lock_state(&state_sync);
+                                        g.media_note = Some(MediaNote {
+                                            kind: "mount_error",
+                                            message: format!("光盘已读取，但挂载失败：{e}"),
+                                        });
+                                        g.last_error = Some(e.to_string());
+                                        g.log(format!("自动挂载失败: {e}"));
+                                    }
+                                }
+                            } else {
+                                handback.active = false;
+                                let mut g = lock_state(&state_sync);
+                                // Empty drive: remember the signature so we do not re-open the drive
+                                // every 3 s; a newly inserted disc changes it (new BSD / preclaim).
+                                g.last_media_sig = if d.has_media { None } else { Some(sig) };
+                                g.detected_blank = None;
+                                g.media_note = None;
+                                if g.fast_takeover && !d.has_media {
+                                    macudf_mmc::preclaim_arm(d.registry_entry_id);
+                                }
+                                if let Some(ref b) = blocker {
+                                    b.clear_allowlist();
                                 }
                             }
                         } else if need_eject_recheck {
@@ -2597,6 +3181,11 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                                     let mut g = lock_state(&state_sync);
                                     g.last_media_sig = None;
                                     g.detected_blank = None;
+                                    g.media_note = None;
+                                    g.system_busy_since = None;
+                                    if g.fast_takeover {
+                                        macudf_mmc::preclaim_arm(d.registry_entry_id);
+                                    }
                                     if let Some(ref b) = blocker {
                                         b.clear_allowlist();
                                     }
@@ -2608,7 +3197,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                 if tick_res.is_err() {
                     let mut g = lock_state(&state_sync);
                     g.last_error = Some("后台监视线程捕获到内部异常，已自动恢复运行".into());
-                    g.log("CRITICAL: recovered panic inside macudf-autosync watcher tick");
+                    g.log("严重：后台监视线程发生内部异常，已自动恢复");
                 }
             }
         })?;
@@ -2712,6 +3301,117 @@ mod tests {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
+    fn test_state() -> super::DaemonState {
+        super::DaemonState {
+            mount_root: std::env::temp_dir(),
+            staging_root: std::env::temp_dir(),
+            active: None,
+            mount_in_progress: false,
+            shutting_down: false,
+            shutdown_pending: 0,
+            hardware_ops: 0,
+            auto_mount: true,
+            last_media_sig: None,
+            detected_blank: None,
+            progress: macudf_mmc::BurnProgress::new(),
+            #[cfg(target_os = "macos")]
+            mount_blocker: None,
+            logs: std::collections::VecDeque::new(),
+            last_error: None,
+            mount_phase: None,
+            mount_phase_since: None,
+            system_busy_since: None,
+            media_note: None,
+            fast_takeover: false,
+            preclaim_handback: None,
+        }
+    }
+
+    #[test]
+    fn status_json_reports_mount_phase_and_media_note() {
+        let mut st = test_state();
+        let json = super::build_status_json(&mut st, "[]");
+        assert!(json.contains("\"mount_phase\":null"));
+        assert!(json.contains("\"media_note\":null"));
+        assert!(json.contains("\"mount_in_progress\":false"));
+
+        st.mount_in_progress = true;
+        st.set_phase("reading");
+        st.media_note = Some(super::MediaNote {
+            kind: "read_error",
+            message: "bad \"sector\"".into(),
+        });
+        let json = super::build_status_json(&mut st, "[]");
+        assert!(json.contains("\"mount_phase\":\"reading\""));
+        assert!(json.contains("\"mount_in_progress\":true"));
+        assert!(json.contains(r#""media_note":{"kind":"read_error","message":"bad \"sector\""}"#));
+
+        // macOS still probing the disc -> synthetic `waiting_system` phase when nothing else runs.
+        st.mount_in_progress = false;
+        st.mount_phase = None;
+        st.system_busy_since = Some(std::time::Instant::now());
+        let json = super::build_status_json(&mut st, "[]");
+        assert!(json.contains("\"mount_phase\":\"waiting_system\""));
+    }
+
+    #[test]
+    fn local_timestamp_is_well_formed() {
+        let (date, time) = super::local_timestamp();
+        assert_eq!(date.len(), 10);
+        assert_eq!(&date[4..5], "-");
+        assert_eq!(time.len(), 8);
+        assert_eq!(&time[2..3], ":");
+    }
+
+    #[test]
+    fn cancel_flag_aborts_disc_reads_and_resets_with_mount_guard() {
+        use macudf_mmc::OpticalDevice;
+        let mock = MockOpticalDevice::new_memory(MockMediaKind::DvdR { ecc_pad: true }, 4096);
+        let mut dev = super::AnyDevice::Mock(mock);
+        let mut buf = vec![0u8; 2048];
+        let _ = dev.read_sectors(0, 1, &mut buf); // unwritten mock sector: result irrelevant
+
+        let state = Arc::new(Mutex::new(test_state()));
+        let cv = Arc::new(std::sync::Condvar::new());
+        {
+            let mut g = state.lock().unwrap();
+            g.mount_in_progress = true;
+            g.set_phase("reading");
+        }
+        let guard = super::MountInProgressGuard {
+            state: Arc::clone(&state),
+            cv: Arc::clone(&cv),
+        };
+        super::MOUNT_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = dev.read_sectors(0, 1, &mut buf).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+
+        drop(guard);
+        assert!(!super::mount_cancelled(), "guard must clear the cancel flag");
+        let g = state.lock().unwrap();
+        assert!(!g.mount_in_progress);
+        assert!(g.mount_phase.is_none());
+    }
+
+    #[test]
+    fn user_facing_helpers() {
+        assert_eq!(super::human_bytes(512), "512 B");
+        assert_eq!(super::human_bytes(1536), "1.5 KiB");
+        assert_eq!(super::human_bytes(3 * 1024 * 1024), "3.0 MiB");
+        assert_eq!(super::backend_label_zh("Built-in NFSv3 (127.0.0.1:1234)"), "内置 NFSv3");
+        assert_eq!(super::backend_label_zh("macFUSE 5 (FSKit)"), "macFUSE 5 (FSKit)");
+        assert!(super::friendly_open_error("ObtainExclusiveAccess returned kIOReturnBusy".into())
+            .contains("macOS 正在检查"));
+        assert_eq!(super::friendly_open_error("other".into()), "other");
+    }
+
+    #[test]
+    fn write_activity_takes_sleep_assertion() {
+        macudf_mmc::power::note_write_activity();
+        #[cfg(target_os = "macos")]
+        assert!(macudf_mmc::power::is_preventing_sleep());
+    }
+
     #[test]
     fn sanitize_mount_dir_name_blocks_traversal_and_bundles() {
         assert_eq!(sanitize_mount_dir_name(".."), "MacUDF_Disc");
@@ -2720,7 +3420,10 @@ mod tests {
         assert_eq!(sanitize_mount_dir_name("Evil.app"), "Evil_app");
         assert_eq!(sanitize_mount_dir_name("Installer.pkg"), "Installer_pkg");
         assert_eq!(sanitize_mount_dir_name("../foo/bar:baz"), "foo_bar_baz");
-        assert_eq!(sanitize_mount_dir_name("2026年备份-01"), "2026年备份-01");
+        // macFUSE FSKit cannot mount on paths with spaces / non-ASCII characters.
+        assert_eq!(sanitize_mount_dir_name("2026年备份-01"), "2026_-01");
+        assert_eq!(sanitize_mount_dir_name("12 24 2026"), "12_24_2026");
+        assert_eq!(sanitize_mount_dir_name("光盘"), "MacUDF_Disc");
     }
 
     #[test]

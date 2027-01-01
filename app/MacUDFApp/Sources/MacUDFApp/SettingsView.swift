@@ -1,0 +1,184 @@
+import AppKit
+import SwiftUI
+
+/// In-popover settings page: groups every preference that used to be scattered over the main view.
+struct SettingsPage: View {
+    @ObservedObject var controller: MacUDFController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            section("常规") {
+                Toggle("开机时自动启动 MacUDF", isOn: Binding(
+                    get: { controller.launchAtLogin },
+                    set: { controller.setLaunchAtLogin($0) }
+                ))
+                Toggle("发送系统通知", isOn: $controller.notificationsEnabled)
+                    .help("挂载完成、刻录完成/失败、可以安全取出光盘、光驱断开时发送 macOS 通知")
+                Toggle("挂载后自动在访达中打开", isOn: $controller.revealOnMount)
+                Toggle("在访达侧边栏显示「MacUDF 光盘」文件夹", isOn: Binding(
+                    get: { controller.inFinderSidebar },
+                    set: { controller.setFinderSidebar($0) }
+                ))
+                .help("把 ~/MacUDF/Discs（挂载的光盘都在这里）固定到访达侧边栏，并换成光盘文件夹图标")
+            }
+
+            section("光盘") {
+                Toggle("插盘自动挂载为可写 U 盘", isOn: Binding(
+                    get: { controller.autoMount },
+                    set: { controller.setAutoMount($0) }
+                ))
+                caption(
+                    controller.autoMount
+                        ? "插入 UDF 光盘后自动挂载，并拦截 macOS 自带的只读挂载。"
+                        : "已关闭：macOS 会按默认方式（只读）打开光盘，需要写入时在主页点「挂载」。"
+                )
+
+                row("挂载方式") {
+                    Picker("", selection: $controller.backendPref) {
+                        ForEach(BackendPreference.allCases) { opt in
+                            Text(opt.title).tag(opt)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
+                }
+
+                row("自动刻录") {
+                    Picker("", selection: $controller.defaultAutoSyncSecs) {
+                        Text("仅手动").tag(UInt64(0))
+                        Text("停止写入 5 秒后").tag(UInt64(5))
+                        Text("停止写入 15 秒后").tag(UInt64(15))
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
+                }
+                caption("新挂载的光盘使用这个设置；已挂载的光盘可在主页单独调整。")
+
+                row("新盘默认卷标") {
+                    TextField("MACUDF_DISC", text: $controller.formatLabel)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 190)
+                }
+
+                Toggle("快速接管新插入的光盘（实验性）", isOn: Binding(
+                    get: { controller.fastTakeover },
+                    set: { controller.setFastTakeover($0) }
+                ))
+                caption("插盘后抢在 macOS 检查光盘之前接管光驱，可把等待从 1–3 分钟缩短到几秒。仍在验证中，如遇异常请关闭。")
+
+                row("挂载位置") {
+                    Button {
+                        controller.openMountRootInFinder()
+                    } label: {
+                        Label("~/MacUDF/Discs", systemImage: "folder")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+
+            section("macFUSE 5（原生 FSKit 挂载）") {
+                let state = controller.status?.macfuse5State ?? "unknown"
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(state == "ready" ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text(macfuseStateTitle(state))
+                        .font(.caption)
+                    Spacer()
+                }
+                caption("未就绪时会自动使用内置 NFSv3，照样可以读写。")
+                HStack(spacing: 6) {
+                    if state == "not_installed" {
+                        Button("一键安装") { controller.installMacFuseOnline() }
+                            .disabled(controller.isBusy)
+                        Button("本地安装包…") { controller.installMacFuseFromLocalPicker() }
+                            .disabled(controller.isBusy)
+                    } else {
+                        Button("重新注册扩展") { controller.registerMacFuseExtension() }
+                            .disabled(controller.isBusy)
+                        Button("打开扩展设置") { controller.openExtensionSettings() }
+                    }
+                    Spacer()
+                }
+                .controlSize(.small)
+            }
+
+            section("诊断") {
+                HStack(spacing: 6) {
+                    Button {
+                        controller.page = .logs
+                    } label: {
+                        Label("查看运行日志", systemImage: "doc.text.magnifyingglass")
+                    }
+                    Button {
+                        controller.copyDiagnostics()
+                    } label: {
+                        Label("复制诊断信息", systemImage: "stethoscope")
+                    }
+                    .help("复制版本、光驱状态和最近日志，方便反馈问题")
+                    Button("新手引导") {
+                        controller.onboardingStep = 0
+                        controller.page = .onboarding
+                    }
+                    .help("重新查看首次使用引导")
+                    Spacer()
+                }
+                .controlSize(.small)
+                let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+                let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+                caption("MacUDF \(version)（Build \(build)）· UDF 2.01 + VAT · 自动过滤 .DS_Store / ._*")
+            }
+        }
+        .toggleStyle(.checkbox)
+        .font(.caption)
+    }
+
+    private func macfuseStateTitle(_ s: String) -> String {
+        switch s {
+        case "ready": return "已就绪"
+        case "needs_registration": return "已安装，FSKit 扩展未注册"
+        case "disabled": return "扩展未在系统设置中开启"
+        case "not_installed": return "未安装"
+        default: return "检测中…"
+        }
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 7) {
+                content()
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
+    }
+
+    private func row<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+            Spacer()
+            content()
+                .controlSize(.small)
+        }
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}

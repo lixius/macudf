@@ -29,7 +29,7 @@ typedef struct MacScsiHandle MacScsiHandle;
 
 /* Enumerate all optical drives (IOSCSIMultimediaCommandsDevice).
  * Returns number of drives written (up to max_count), or negative on error. */
-int32_t macudf_list_drives(MacOpticalDriveInfo *out_drives, size_t max_count);
+int32_t macudf_list_drives(MacOpticalDriveInfo *out_drives, size_t max_count, int32_t check_exclusive);
 
 /* Open a drive by its IORegistry entry ID.
  * If unmount_first != 0, unmounts any BSD volumes belonging to this drive via DiskArbitration.
@@ -41,6 +41,13 @@ MacScsiHandle *macudf_open_drive(
     char *err_msg,
     size_t err_msg_len
 );
+
+/* Fast takeover (experimental): grab exclusive access to newly inserted media before the macOS
+ * filesystem probe does. `arm` is one-shot per insertion; `generation` is non-zero while a
+ * preclaimed handle for the drive is waiting to be picked up by macudf_open_drive(). */
+void macudf_preclaim_set_enabled(int32_t enabled);
+void macudf_preclaim_arm(uint64_t drive_entry_id);
+uint64_t macudf_preclaim_generation(uint64_t drive_entry_id);
 
 /* Execute a raw SCSI CDB synchronously.
  * Returns 0 on IOKit transport success (check scsi_status_out for CHECK CONDITION etc.),

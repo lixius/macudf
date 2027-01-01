@@ -18,7 +18,7 @@ use macudf_udf::{StagedOp, UdfVolume};
 use macudf_vfs::OverlayFs;
 
 #[cfg(target_os = "macos")]
-use macudf_mmc::{MacOpticalTransport, list_drives};
+use macudf_mmc::{MacOpticalTransport, list_drives, list_drives_detailed};
 
 static STOP_MOUNT: AtomicBool = AtomicBool::new(false);
 
@@ -123,7 +123,7 @@ fn run_probe(unmount: bool) -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "macos")]
     {
-        let drives = list_drives()?;
+        let drives = list_drives_detailed()?;
         if drives.is_empty() {
             println!("No optical drives found (IOSCSIMultimediaCommandsDevice).");
             println!("Plug in a USB CD/DVD drive and re-run `macudf probe`.");

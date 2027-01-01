@@ -36,7 +36,14 @@ mod imp {
     }
 
     unsafe extern "C" {
-        fn macudf_list_drives(out_drives: *mut MacOpticalDriveInfo, max_count: usize) -> i32;
+        fn macudf_preclaim_set_enabled(enabled: i32);
+        fn macudf_preclaim_arm(drive_entry_id: u64);
+        fn macudf_preclaim_generation(drive_entry_id: u64) -> u64;
+        fn macudf_list_drives(
+            out_drives: *mut MacOpticalDriveInfo,
+            max_count: usize,
+            check_exclusive: i32,
+        ) -> i32;
         fn macudf_open_drive(
             registry_entry_id: u64,
             unmount_first: i32,
@@ -130,7 +137,18 @@ mod imp {
     }
 
     /// List all optical drives currently attached to macOS (`IOSCSIMultimediaCommandsDevice`).
+    /// Cheap enough for frequent polling: `exclusive_available` is not probed (reported `true`).
     pub fn list_drives() -> Result<Vec<SystemDriveInfo>> {
+        list_drives_impl(false)
+    }
+
+    /// Like [`list_drives`] but also probes `exclusive_available` (creates an MMC user client per
+    /// drive, which costs an Authorization round trip; use for diagnostics only).
+    pub fn list_drives_detailed() -> Result<Vec<SystemDriveInfo>> {
+        list_drives_impl(true)
+    }
+
+    fn list_drives_impl(check_exclusive: bool) -> Result<Vec<SystemDriveInfo>> {
         let mut raw: Vec<MacOpticalDriveInfo> = (0..16)
             .map(|_| MacOpticalDriveInfo {
                 registry_entry_id: 0,
@@ -145,7 +163,8 @@ mod imp {
             })
             .collect();
 
-        let count = unsafe { macudf_list_drives(raw.as_mut_ptr(), raw.len()) };
+        let count =
+            unsafe { macudf_list_drives(raw.as_mut_ptr(), raw.len(), check_exclusive as i32) };
         if count < 0 {
             return Err(MmcError::Transport {
                 code: count,
@@ -170,6 +189,26 @@ mod imp {
             });
         }
         Ok(out)
+    }
+
+    /// Fast takeover (experimental): enable/disable grabbing newly inserted media before the
+    /// macOS filesystem probe (see `macos_scsi.c`). Requires the mount blocker thread running.
+    pub fn preclaim_set_enabled(enabled: bool) {
+        unsafe { macudf_preclaim_set_enabled(enabled as i32) }
+    }
+
+    /// Arm a one-shot takeover for the next disc inserted into `drive_entry_id` (call when the
+    /// drive is known to be empty).
+    pub fn preclaim_arm(drive_entry_id: u64) {
+        unsafe { macudf_preclaim_arm(drive_entry_id) }
+    }
+
+    /// `Some(generation)` while a preclaimed handle for this drive awaits `open_drive`.
+    pub fn preclaim_pending(drive_entry_id: u64) -> Option<u64> {
+        match unsafe { macudf_preclaim_generation(drive_entry_id) } {
+            0 => None,
+            g => Some(g),
+        }
     }
 
     pub struct MacOpticalTransport {
@@ -280,4 +319,7 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{MacOpticalTransport, OpticalMountBlocker, list_drives};
+pub use imp::{
+    MacOpticalTransport, OpticalMountBlocker, list_drives, list_drives_detailed, preclaim_arm,
+    preclaim_pending, preclaim_set_enabled,
+};

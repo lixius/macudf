@@ -1,0 +1,62 @@
+import Foundation
+import Testing
+
+@testable import MacUDFApp
+
+struct ModelsTests {
+    @Test func decodesStatusWithNewFields() throws {
+        let json = """
+        {"ok":true,"auto_mount":true,"drives":[{"index":0,"name":"DVD RW","revision":"1.00","bsd_name":"disk4",
+        "has_media":true,"is_mounted":false,"exclusive_available":true}],"active":null,"last_error":null,
+        "mount_phase":"reading","mount_phase_secs":12,"mount_in_progress":true,
+        "media_note":{"kind":"read_error","message":"坏扇区"},"log_path":"/tmp/daemon.log",
+        "preventing_sleep":true,"fast_takeover":false,"logs":["16:00:00 hi"]}
+        """
+        let st = try UnixSocketRPC.decode(DaemonStatus.self, from: Data(json.utf8))
+        #expect(st.mountPhase == "reading")
+        #expect(st.mountPhaseSecs == 12)
+        #expect(st.mediaNote == MediaNote(kind: "read_error", message: "坏扇区"))
+        #expect(st.preventingSleep == true)
+        #expect(st.fastTakeover == false)
+        #expect(st.drives?.first?.bsdName == "disk4")
+    }
+
+    @Test func decodesMinimalErrorReply() throws {
+        let st = try UnixSocketRPC.decode(DaemonStatus.self, from: Data(#"{"ok":false,"error":"busy"}"#.utf8))
+        #expect(!st.ok)
+        #expect(st.error == "busy")
+        #expect(st.mountPhase == nil)
+    }
+
+    @Test func decodeErrorShowsRawReply() {
+        do {
+            _ = try UnixSocketRPC.decode(DaemonStatus.self, from: Data("not json".utf8))
+            Issue.record("expected decode failure")
+        } catch {
+            let msg = (error as NSError).localizedDescription
+            #expect(msg.contains("后台引擎响应无法解析"))
+            #expect(msg.contains("not json"))
+        }
+    }
+
+    @Test func discStatusTranslation() {
+        #expect(discStatusTitle("Empty (Blank)") == "空白盘")
+        #expect(discStatusTitle("Incomplete (Appendable)") == "未封盘，可追加写入")
+        #expect(discStatusTitle("Complete (Finalized)") == "已封盘（只读）")
+        #expect(discStatusTitle("No Media") == "无光盘")
+        #expect(discStatusTitle("weird") == "weird")
+    }
+
+    @Test func mountPhaseTitles() {
+        #expect(mountPhaseTitle("waiting_system").contains("macOS"))
+        #expect(mountPhaseTitle("reading").contains("读取"))
+        #expect(mountPhaseHint("reading") != nil)
+        #expect(mountPhaseHint("mounting") == nil)
+    }
+
+    @Test func formatBytesIsHumanReadable() {
+        #expect(formatBytes(512) == "512 B")
+        #expect(formatBytes(1536) == "1.5 KiB")
+        #expect(formatBytes(700 * 1024 * 1024) == "700.0 MiB")
+    }
+}

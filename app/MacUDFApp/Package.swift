@@ -13,6 +13,11 @@ let package = Package(
         .executableTarget(
             name: "MacUDFApp",
             path: "Sources/MacUDFApp"
-        )
+        ),
+        .testTarget(
+            name: "MacUDFAppTests",
+            dependencies: ["MacUDFApp"],
+            path: "Tests/MacUDFAppTests"
+        ),
     ]
 )
