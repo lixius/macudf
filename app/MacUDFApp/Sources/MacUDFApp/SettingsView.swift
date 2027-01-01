@@ -99,22 +99,35 @@ struct SettingsPage: View {
                 } else {
                     caption("未就绪时会自动使用内置 NFSv3，照样可以读写。")
                 }
-                HStack(spacing: 6) {
-                    if state == "not_installed" {
+                if state == "not_installed" {
+                    HStack(spacing: 6) {
                         Button("一键安装") { controller.installMacFuseOnline() }
                             .disabled(controller.isBusy)
                         Button("本地安装包…") { controller.installMacFuseFromLocalPicker() }
                             .disabled(controller.isBusy)
-                    } else {
-                        Button(isOutdated ? "更新到最新版" : "检查更新") { controller.installMacFuseOnline() }
-                            .disabled(controller.isBusy)
-                        Button("重新注册扩展") { controller.registerMacFuseExtension() }
-                            .disabled(controller.isBusy)
-                        Button("打开扩展设置") { controller.openExtensionSettings() }
+                        Button("官网下载") { controller.openMacFuseWebsite() }
+                        Spacer()
                     }
-                    Spacer()
+                    .controlSize(.small)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button(isOutdated ? "更新到最新版" : "检查更新") { controller.installMacFuseOnline() }
+                                .disabled(controller.isBusy)
+                            Button("本地安装包…") { controller.installMacFuseFromLocalPicker() }
+                                .disabled(controller.isBusy)
+                            Button("官网下载") { controller.openMacFuseWebsite() }
+                            Spacer()
+                        }
+                        HStack(spacing: 6) {
+                            Button("重新注册扩展") { controller.registerMacFuseExtension() }
+                                .disabled(controller.isBusy)
+                            Button("打开扩展设置") { controller.openExtensionSettings() }
+                            Spacer()
+                        }
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
             }
 
             section("诊断") {

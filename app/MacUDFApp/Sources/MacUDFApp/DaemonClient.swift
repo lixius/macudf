@@ -149,11 +149,15 @@ final class MacUDFController: ObservableObject {
         didSet {
             if errorBanner != oldValue {
                 errorBannerTime = errorBanner == nil ? nil : Date()
+                showMacFuseDownloadFallback = false
             }
         }
     }
     /// When the current error banner appeared (shown next to the message, included in "copy").
     @Published var errorBannerTime: Date?
+    /// True when the active error banner came from an online macFUSE download/API failure,
+    /// surfacing direct "前往官网下载" and "选择本地安装包…" buttons right inside the banner.
+    @Published var showMacFuseDownloadFallback: Bool = false
     @Published var notificationsEnabled: Bool = NotificationPresenter.shared.isEnabled {
         didSet { NotificationPresenter.shared.isEnabled = notificationsEnabled }
     }
@@ -999,6 +1003,11 @@ final class MacUDFController: ObservableObject {
                 await self.refreshStatus()
             case .failure(let err):
                 self.errorBanner = err.localizedDescription
+                if case MacFuseInstallerError.userCancelled = err {
+                    self.showMacFuseDownloadFallback = false
+                } else {
+                    self.showMacFuseDownloadFallback = true
+                }
             }
         }
     }

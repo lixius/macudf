@@ -292,6 +292,27 @@ struct PopoverContentView: View {
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
+                        if controller.showMacFuseDownloadFallback {
+                            HStack(spacing: 6) {
+                                Button {
+                                    controller.openMacFuseWebsite()
+                                } label: {
+                                    Label("前往官网下载", systemImage: "safari")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                Button("本地安装包…") {
+                                    controller.installMacFuseFromLocalPicker()
+                                }
+                                .buttonStyle(.bordered)
+                                Button("重试") {
+                                    controller.installMacFuseOnline()
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            .controlSize(.small)
+                            .disabled(controller.isBusy)
+                            .padding(.top, 2)
+                        }
                         HStack(spacing: 8) {
                             if let t = controller.errorBannerTime {
                                 Text(t, format: .dateTime.hour().minute().second())
