@@ -56,12 +56,13 @@ typedef struct MacFuse3Session MacFuse3Session;
 /* Returns 1 if macFUSE 5 libfuse3 dylib is available on this machine, 0 otherwise. */
 int32_t macudf_fuse3_is_available(void);
 
-/* Mount a filesystem via dynamically loaded macFUSE 5 (libfuse3, -o backend=fskit).
+/* Mount a filesystem via dynamically loaded macFUSE 5 (libfuse3, -o backend=fskit[,local]).
  * Returns session handle on success (ready to run loop), or NULL on failure with err_msg filled. */
 MacFuse3Session *macudf_fuse3_mount(
     const char *mountpoint,
     const char *volname,
     int32_t use_fskit_backend,
+    int32_t use_local_mode,
     const MacUdfFuseCallbacks *callbacks,
     char *err_msg,
     size_t err_msg_len

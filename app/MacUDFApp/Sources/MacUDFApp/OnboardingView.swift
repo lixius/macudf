@@ -81,7 +81,7 @@ struct OnboardingPage: View {
                 ))
                 .toggleStyle(.checkbox)
             }
-            Toggle("在访达侧边栏显示「MacUDF 光盘」文件夹", isOn: Binding(
+            Toggle("在访达侧边栏显示 Discs 挂载目录", isOn: Binding(
                 get: { controller.inFinderSidebar },
                 set: { controller.setFinderSidebar($0) }
             ))

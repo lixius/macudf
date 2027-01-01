@@ -2587,6 +2587,24 @@ fn handle_client(
     }
 }
 
+fn cleanup_empty_stale_mountpoints(mount_root: &Path) {
+    let Ok(rd) = fs::read_dir(mount_root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('.') || name_s.starts_with("Icon") {
+            continue;
+        }
+        let path = entry.path();
+        if !macudf_mount::is_mountpoint_present(&path) {
+            // `remove_dir` only removes completely empty directories; files or non-empty dirs are untouched.
+            let _ = fs::remove_dir(&path);
+        }
+    }
+}
+
 pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(mount_root)?;
     if let Some(parent) = socket_path.parent() {
@@ -2599,6 +2617,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
     // Single-instance flock MUST succeed BEFORE removing any existing socket file!
     let _instance_lock = acquire_daemon_lock(socket_path)?;
     install_daemon_signal_handlers();
+    cleanup_empty_stale_mountpoints(mount_root);
 
     let _ = fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)?;
@@ -2653,6 +2672,147 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
                 tick += 1;
 
                 let tick_res = catch_unwind(AssertUnwindSafe(|| {
+                    // 0. Detect external unmount (e.g. user clicked ⏏ in Finder's sidebar on a
+                    //    macFUSE local FSKit volume): flush pending staged writes safely, clean up
+                    //    the FUSE session, unlock the tray, and physically eject the disc.
+                    let ext_unmount = {
+                        let mut guard = lock_state(&state_sync);
+                        if !guard.shutting_down {
+                            if let Some(ref mut act) = guard.active {
+                                if !act.is_syncing
+                                    && !act.is_unmounting
+                                    && act.mounted.is_externally_unmounted()
+                                {
+                                    act.is_unmounting = true;
+                                    act.is_syncing = true;
+                                    let fs_arc = Arc::clone(act.mounted.fs());
+                                    let physical_id = act.physical_entry_id;
+                                    let progress = Arc::clone(&guard.progress);
+                                    guard.hardware_ops += 1;
+                                    Some((fs_arc, physical_id, progress))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((fs_arc, physical_id, progress)) = ext_unmount {
+                        let _op_guard = ActiveOpGuard::new(
+                            Arc::clone(&state_sync),
+                            Arc::clone(&sync_cv_bg),
+                            true,
+                            true,
+                            true,
+                        );
+                        lock_state(&state_sync)
+                            .log("检测到访达推出光盘，正在检查待刻录变更并安全弹出…");
+
+                        let mut sync_warn: Option<String> = None;
+                        let mut skip_eject = false;
+                        let (poisoned, awaiting_confirm, has_dirty) = {
+                            let (mut fsg, poisoned) = lock_fs_recover_poisoned(&fs_arc);
+                            if poisoned {
+                                fsg.set_draining(true);
+                                (true, false, false)
+                            } else {
+                                let awaiting = fsg.is_awaiting_recovery_confirm();
+                                let dirty = fsg.pending_summary().is_dirty();
+                                fsg.set_draining(true);
+                                (false, awaiting, dirty)
+                            }
+                        };
+
+                        if poisoned {
+                            skip_eject = true;
+                            sync_warn = Some(
+                                "访达已卸载光盘，但文件系统状态异常，未刻录的暂存文件已保留在本机目录。"
+                                    .into(),
+                            );
+                        } else if awaiting_confirm {
+                            skip_eject = true;
+                            sync_warn = Some(
+                                "访达已卸载光盘，但存在尚未确认的恢复变更（未自动刻录，已保留在本机暂存区）；重新挂载后可确认刻录或导出。"
+                                    .into(),
+                            );
+                        } else if has_dirty {
+                            progress.set_phase("访达已推出光盘，正在同步待刻录变更到光盘...");
+                            match run_lock_free_sync(&fs_arc, false) {
+                                Ok(rep) => {
+                                    if rep.ops_committed > 0 {
+                                        lock_state(&state_sync).log(format!(
+                                            "访达推出前已自动刻录 {} 项变更（{}），VAT 位于扇区 {:?}",
+                                            rep.ops_committed,
+                                            human_bytes(rep.bytes_written as u64),
+                                            rep.new_vat_lba
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    skip_eject = true;
+                                    sync_warn = Some(format!(
+                                        "访达推出时同步刻录失败，未刻录的暂存文件已安全保留在本机目录：{e}"
+                                    ));
+                                }
+                            }
+                        }
+
+                        let active = {
+                            let mut guard = lock_state(&state_sync);
+                            guard.active.take()
+                        };
+                        if let Some(mut act) = active {
+                            let _ = act.mounted.unmount();
+                            let mut eject_err: Option<String> = None;
+                            {
+                                let (mut fsg, poisoned_now) = lock_fs_recover_poisoned(&fs_arc);
+                                fsg.set_prevent_medium_removal(false);
+                                if !skip_eject && !poisoned_now {
+                                    progress.set_phase("正在弹出光盘...");
+                                    if let Err(e) = fsg.finish_eject(false, false, true) {
+                                        eject_err = Some(e.to_string());
+                                    }
+                                }
+                            }
+                            drop(act);
+                            progress.clear();
+
+                            let mut guard = lock_state(&state_sync);
+                            if let Some(msg) = sync_warn {
+                                guard.last_error = Some(msg.clone());
+                                guard.log(msg);
+                            } else if let Some(e) = eject_err {
+                                let msg = format!("数据已安全写入，但弹出光盘时出现警告: {e}");
+                                guard.last_error = Some(msg.clone());
+                                guard.log(msg);
+                            } else {
+                                guard.last_media_sig = None;
+                                guard.detected_blank = None;
+                                guard.media_note = None;
+                                guard.system_busy_since = None;
+                                guard.last_error = None;
+                                #[cfg(target_os = "macos")]
+                                {
+                                    if guard.fast_takeover {
+                                        if let Some(drive_id) = physical_id {
+                                            macudf_mmc::preclaim_arm(drive_id);
+                                        }
+                                    }
+                                    if let Some(ref blocker) = guard.mount_blocker {
+                                        blocker.clear_allowlist();
+                                    }
+                                }
+                                guard.log("已通过访达安全弹出光盘");
+                            }
+                        } else {
+                            progress.clear();
+                        }
+                        return;
+                    }
+
                     // 1. Flush debounced persistent journal & run idle auto-sync with exponential backoff
                     let should_sync = {
                         let mut guard = lock_state(&state_sync);

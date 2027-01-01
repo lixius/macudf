@@ -103,7 +103,7 @@ pub(crate) fn mount_table_contains_mountpoint(mount_output: &str, mountpoint: &P
 
 /// Inspect the kernel mount table via `/sbin/mount` (non-blocking; does not touch vnodes)
 /// to verify whether `mountpoint` is still mounted before escalating to force unmount.
-pub(crate) fn is_mountpoint_present(mountpoint: &Path) -> bool {
+pub fn is_mountpoint_present(mountpoint: &Path) -> bool {
     let Ok(out) = Command::new("/sbin/mount").output() else {
         return true; // fail-open to existing unmount path if /sbin/mount cannot run
     };
@@ -169,17 +169,42 @@ pub enum MountBackendChoice {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveBackend {
-    MacFuse5Fskit,
+    MacFuse5Fskit { local: bool },
     BuiltinNfs3 { port: u16 },
 }
 
 impl fmt::Display for ActiveBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MacFuse5Fskit => write!(f, "macFUSE 5 (FSKit)"),
+            Self::MacFuse5Fskit { local: true } => write!(f, "macFUSE 5 (FSKit 本地卷)"),
+            Self::MacFuse5Fskit { local: false } => write!(f, "macFUSE 5 (FSKit)"),
             Self::BuiltinNfs3 { port } => write!(f, "Built-in NFSv3 (127.0.0.1:{port})"),
         }
     }
+}
+
+/// Try macFUSE 5 FSKit with `-o local` first on macFUSE 5.5+ so mounted discs appear natively in
+/// Finder's "Locations" sidebar; automatically fall back to standard FSKit if `macFUSE (local)`
+/// is disabled or unavailable.
+fn mount_fskit_prefer_local<D: OpticalDevice + Send + 'static>(
+    fs: Arc<Mutex<OverlayFs<D>>>,
+    mountpoint: &Path,
+    volname: &str,
+) -> Result<(fuse3::Fuse3MountHandle<D>, bool)> {
+    if fuse3::supports_local_fskit() {
+        match fuse3::Fuse3MountHandle::mount(Arc::clone(&fs), mountpoint, volname, true, true) {
+            Ok(h) => return Ok((h, true)),
+            Err(local_err) => {
+                eprintln!(
+                    "[macudf-mount] FSKit local mount unavailable ({local_err}), retrying standard FSKit"
+                );
+                // Failed mount cleans up the empty mountpoint dir; recreate before retrying.
+                fs::create_dir_all(mountpoint)?;
+            }
+        }
+    }
+    let h = fuse3::Fuse3MountHandle::mount(fs, mountpoint, volname, true, false)?;
+    Ok((h, false))
 }
 
 enum InnerMount<D: OpticalDevice + Send + 'static> {
@@ -207,16 +232,11 @@ impl<D: OpticalDevice + Send + 'static> MountedVolume<D> {
 
         match choice {
             MountBackendChoice::MacFuse5Fskit => {
-                let handle = fuse3::Fuse3MountHandle::mount(
-                    Arc::clone(&fs),
-                    mountpoint,
-                    volname,
-                    true,
-                )?;
+                let (handle, local) = mount_fskit_prefer_local(Arc::clone(&fs), mountpoint, volname)?;
                 Ok(Self {
                     fs,
                     mountpoint: mountpoint.to_path_buf(),
-                    backend: ActiveBackend::MacFuse5Fskit,
+                    backend: ActiveBackend::MacFuse5Fskit { local },
                     fallback_reason: None,
                     inner: InnerMount::Fuse3(handle),
                 })
@@ -238,17 +258,12 @@ impl<D: OpticalDevice + Send + 'static> MountedVolume<D> {
                 } else if !fuse3::is_fskit_registered() {
                     Some("macFUSE 5 的 FSKit 扩展尚未注册（在设置中注册并重启 Mac 后生效）".into())
                 } else {
-                    match fuse3::Fuse3MountHandle::mount(
-                        Arc::clone(&fs),
-                        mountpoint,
-                        volname,
-                        true,
-                    ) {
-                        Ok(handle) => {
+                    match mount_fskit_prefer_local(Arc::clone(&fs), mountpoint, volname) {
+                        Ok((handle, local)) => {
                             return Ok(Self {
                                 fs,
                                 mountpoint: mountpoint.to_path_buf(),
-                                backend: ActiveBackend::MacFuse5Fskit,
+                                backend: ActiveBackend::MacFuse5Fskit { local },
                                 fallback_reason: None,
                                 inner: InnerMount::Fuse3(handle),
                             });
@@ -301,6 +316,14 @@ impl<D: OpticalDevice + Send + 'static> MountedVolume<D> {
         fuse3::is_fskit_registered()
     }
 
+    /// True when the mount detached externally (e.g. user clicked ⏏ in Finder's sidebar).
+    pub fn is_externally_unmounted(&self) -> bool {
+        match &self.inner {
+            InnerMount::Fuse3(h) => h.is_externally_unmounted(),
+            InnerMount::Nfs3(_) => false,
+        }
+    }
+
     pub fn unmount(&mut self) -> Result<()> {
         match &mut self.inner {
             InnerMount::Fuse3(h) => h.unmount(),
@@ -349,5 +372,19 @@ macudf://1 on /Users/test/MacUDF/Discs/CUSTOM_TYPE (userfs, nodev)\n\
             sample,
             Path::new("/Users/test/MacUDF/Discs/UNMOUNTED")
         ));
+    }
+
+    #[test]
+    fn plist_version_parsing_for_local_fskit() {
+        let xml = r#"<plist><dict><key>CFBundleShortVersionString</key><string>5.5.0</string></dict></plist>"#;
+        assert_eq!(
+            crate::fuse3::parse_plist_short_version(xml).as_deref(),
+            Some("5.5.0")
+        );
+        assert!(crate::fuse3::version_at_least("5.5.0", 5, 5, 0));
+        assert!(crate::fuse3::version_at_least("5.6.1", 5, 5, 0));
+        assert!(crate::fuse3::version_at_least("6.0.0", 5, 5, 0));
+        assert!(!crate::fuse3::version_at_least("5.4.9", 5, 5, 0));
+        assert!(!crate::fuse3::version_at_least("5.2.0", 5, 5, 0));
     }
 }

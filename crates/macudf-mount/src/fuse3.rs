@@ -68,6 +68,7 @@ unsafe extern "C" {
         mountpoint: *const c_char,
         volname: *const c_char,
         use_fskit_backend: i32,
+        use_local_mode: i32,
         callbacks: *const MacUdfFuseCallbacks,
         err_msg: *mut c_char,
         err_msg_len: usize,
@@ -79,6 +80,50 @@ unsafe extern "C" {
 
 const MACFUSE_CLI_PATH: &str =
     "/Library/Filesystems/macfuse.fs/Contents/Resources/macfuse.app/Contents/MacOS/macfuse";
+const MACFUSE_INFO_PLIST: &str = "/Library/Filesystems/macfuse.fs/Contents/Info.plist";
+const MACFUSE_LOCAL_APPEX: &str = "/Library/Filesystems/macfuse.fs/Contents/Resources/macfuse.app/Contents/Extensions/io.macfuse.app.fsmodule.macfuse-local.appex";
+
+/// Extract `CFBundleShortVersionString` from a standard XML `Info.plist`.
+pub(crate) fn parse_plist_short_version(plist_xml: &str) -> Option<String> {
+    let key_idx = plist_xml.find("<key>CFBundleShortVersionString</key>")?;
+    let after_key = &plist_xml[key_idx + "<key>CFBundleShortVersionString</key>".len()..];
+    let open = after_key.find("<string>")?;
+    let after_open = &after_key[open + "<string>".len()..];
+    let close = after_open.find("</string>")?;
+    let ver = after_open[..close].trim();
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver.to_string())
+    }
+}
+
+pub(crate) fn version_at_least(ver: &str, min_major: u32, min_minor: u32, min_patch: u32) -> bool {
+    let mut parts = ver.split('.').map(|p| {
+        p.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u32>()
+            .unwrap_or(0)
+    });
+    let maj = parts.next().unwrap_or(0);
+    let min = parts.next().unwrap_or(0);
+    let pat = parts.next().unwrap_or(0);
+    (maj, min, pat) >= (min_major, min_minor, min_patch)
+}
+
+/// Returns `true` when macFUSE 5.5.0+ and its `macfuse-local` FSKit module are installed.
+/// macFUSE 5.5.0 fixed Disk Arbitration integration for `-o backend=fskit,local`, making mounted
+/// volumes appear natively in Finder's "Locations" sidebar with a working eject button.
+pub fn supports_local_fskit() -> bool {
+    if !Path::new(MACFUSE_LOCAL_APPEX).exists() {
+        return false;
+    }
+    let Ok(xml) = std::fs::read_to_string(MACFUSE_INFO_PLIST) else {
+        return false;
+    };
+    parse_plist_short_version(&xml).is_some_and(|v| version_at_least(&v, 5, 5, 0))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacFuse5State {
@@ -676,6 +721,7 @@ pub struct Fuse3MountHandle<D: OpticalDevice + Send + 'static> {
     loop_exited: Arc<AtomicBool>,
     loop_thread: Option<JoinHandle<()>>,
     _ctx_box: Option<Box<FuseContext<D>>>,
+    local_mode: bool,
     unmounted: bool,
 }
 
@@ -685,6 +731,7 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
         mountpoint: &Path,
         volname: &str,
         use_fskit_backend: bool,
+        use_local: bool,
     ) -> Result<Self> {
         if !is_available() {
             return Err(MountError::FuseUnavailable(
@@ -724,6 +771,7 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
                 mp_c.as_ptr(),
                 vol_c.as_ptr(),
                 if use_fskit_backend { 1 } else { 0 },
+                if use_local { 1 } else { 0 },
                 &callbacks,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
@@ -758,7 +806,8 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
         // Wait until the FSKit mount actually attaches onto `mountpoint` (its st_dev differs from
         // its parent directory) so callers/Finder never accidentally write to the unmounted folder!
         // FSKit can take well over 6s to attach (first mount after boot / extension cold start).
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let wait_secs = if use_local { 12 } else { 20 };
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
         let mut attached = false;
         while Instant::now() < deadline {
             if loop_exited.load(Ordering::SeqCst) {
@@ -809,8 +858,19 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
             loop_exited,
             loop_thread: Some(loop_thread),
             _ctx_box: Some(ctx_box),
+            local_mode: use_local,
             unmounted: false,
         })
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local_mode
+    }
+
+    /// True if the FUSE event loop exited without our own `unmount()` being called — e.g. the user
+    /// clicked ⏏ next to the local volume in Finder's sidebar.
+    pub fn is_externally_unmounted(&self) -> bool {
+        !self.unmounted && self.loop_exited.load(Ordering::SeqCst)
     }
 
     pub fn unmount(&mut self) -> Result<()> {

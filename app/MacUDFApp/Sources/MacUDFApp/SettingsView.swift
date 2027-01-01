@@ -15,11 +15,11 @@ struct SettingsPage: View {
                 Toggle("发送系统通知", isOn: $controller.notificationsEnabled)
                     .help("挂载完成、刻录完成/失败、可以安全取出光盘、光驱断开时发送 macOS 通知")
                 Toggle("挂载后自动在访达中打开", isOn: $controller.revealOnMount)
-                Toggle("在访达侧边栏显示「MacUDF 光盘」文件夹", isOn: Binding(
+                Toggle("在访达侧边栏显示 Discs 挂载目录", isOn: Binding(
                     get: { controller.inFinderSidebar },
                     set: { controller.setFinderSidebar($0) }
                 ))
-                .help("把 ~/MacUDF/Discs（挂载的光盘都在这里）固定到访达侧边栏，并换成光盘文件夹图标")
+                .help("把 ~/MacUDF/Discs（在侧边栏显示为 Discs）固定到访达「个人收藏」；启用 macFUSE 5.5+ 本地卷后，已挂载的光盘也会直接出现在访达「位置」栏")
             }
 
             section("光盘") {
@@ -97,7 +97,7 @@ struct SettingsPage: View {
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    caption("未就绪时会自动使用内置 NFSv3，照样可以读写。")
+                    caption("已启用 macFUSE 5.5+ 且开启「macFUSE (local)」时，光盘会作为本地卷直接显示在访达侧边栏「位置」中并支持直接点 ⏏ 安全弹出；未就绪时自动回退内置 NFSv3。")
                 }
                 if state == "not_installed" {
                     HStack(spacing: 6) {

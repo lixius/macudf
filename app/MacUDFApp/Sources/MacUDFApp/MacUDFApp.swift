@@ -723,6 +723,9 @@ struct MountedDiscSection: View {
     let active: ActiveMountInfo
 
     var shortBackendLabel: String {
+        if active.backend.contains("本地卷") {
+            return "macFUSE 5 (FSKit 本地卷)"
+        }
         if active.backend.contains("macFUSE") {
             return "macFUSE 5 (FSKit)"
         }

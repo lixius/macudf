@@ -412,6 +412,7 @@ MacFuse3Session *macudf_fuse3_mount(
     const char *mountpoint,
     const char *volname,
     int32_t use_fskit_backend,
+    int32_t use_local_mode,
     const MacUdfFuseCallbacks *callbacks,
     char *err_msg,
     size_t err_msg_len
@@ -459,7 +460,10 @@ MacFuse3Session *macudf_fuse3_mount(
 
     char opt_buf[512];
     const char *vname = (volname && volname[0]) ? volname : "MacUDF";
-    if (use_fskit_backend) {
+    if (use_fskit_backend && use_local_mode) {
+        /* macFUSE 5.5+ local FSKit backend: surfaces as a native local ejectable volume in Finder's Locations sidebar */
+        snprintf(opt_buf, sizeof(opt_buf), "backend=fskit,local,volname=%s,fsname=macudf", vname);
+    } else if (use_fskit_backend) {
         /* Standard FSKit backend mounts directly via macfuse.appex without spawning hdiutil dmg helpers */
         snprintf(opt_buf, sizeof(opt_buf), "backend=fskit,volname=%s,fsname=macudf", vname);
     } else {
