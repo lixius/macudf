@@ -2541,7 +2541,13 @@ fn handle_client(
     }
     let _guard = ClientDrop(active_clients);
 
+    // On macOS/BSD, accept() inherits O_NONBLOCK from the non-blocking UnixListener.
+    // Restore blocking mode so read/write timeouts take effect and the post-reply loop
+    // does not immediately fail with EAGAIN (which would append a spurious error JSON line
+    // right behind the real response on the same socket!).
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut writer = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -2551,10 +2557,11 @@ fn handle_client(
         let line = match read_bounded_line(&mut reader, MAX_IPC_LINE_BYTES) {
             Ok(Some(l)) => l,
             Ok(None) => break,
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 let _ = writeln!(writer, "{{\"ok\":false,\"error\":\"IPC request too large or invalid\"}}");
                 break;
             }
+            Err(_) => break,
         };
         if line.trim().is_empty() {
             continue;
@@ -3224,6 +3231,7 @@ pub fn run_daemon(socket_path: &Path, mount_root: &Path) -> Result<(), Box<dyn s
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
                 if !peer_matches_current_uid(&stream) {
                     let _ = writeln!(
                         stream,
@@ -3518,5 +3526,55 @@ mod tests {
         assert!(!should_skip_shutdown_burn(false, false, false, false, false));
         assert!(!should_skip_shutdown_burn(false, false, true, false, false));
         assert!(!should_skip_shutdown_burn(false, true, true, false, false));
+    }
+
+    #[test]
+    fn nonblocking_listener_handle_client_emits_single_json_line() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::Duration;
+
+        let sock = std::env::temp_dir().join(format!(
+            "macudf-ipc-nonblock-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind test socket");
+        listener.set_nonblocking(true).expect("set nonblocking");
+
+        let state = Arc::new(Mutex::new(test_state()));
+        let cv = Arc::new(std::sync::Condvar::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(1));
+
+        let mut client = UnixStream::connect(&sock).expect("connect");
+        let (server_stream, _) = listener.accept().expect("accept");
+
+        let st = Arc::clone(&state);
+        let c = Arc::clone(&cv);
+        let sh = Arc::clone(&shutdown);
+        let ac = Arc::clone(&active);
+        let server_handle = std::thread::spawn(move || {
+            super::handle_client(server_stream, st, c, sh, ac);
+        });
+
+        // Deliberately delay client write to ensure server doesn't fail with EAGAIN on first read.
+        std::thread::sleep(Duration::from_millis(30));
+        client.write_all(b"{\"cmd\":\"status\"}\n").expect("write");
+        // Deliberately delay client read so server loops back to next read before client drains buffer.
+        std::thread::sleep(Duration::from_millis(80));
+        client.shutdown(std::net::Shutdown::Write).expect("shutdown write");
+
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).expect("read reply");
+        let text = String::from_utf8(buf).expect("valid utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "expected exactly 1 JSON line, got: {text:?}");
+        assert!(lines[0].starts_with("{\"ok\":true,"));
+        assert!(lines[0].ends_with('}'));
+
+        let _ = server_handle.join();
+        let _ = std::fs::remove_file(&sock);
     }
 }

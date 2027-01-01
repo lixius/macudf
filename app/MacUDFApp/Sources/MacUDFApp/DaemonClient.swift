@@ -16,6 +16,14 @@ enum UnixSocketRPC {
         return line
     }
 
+    /// Extract the first newline-delimited JSON frame from a raw socket buffer.
+    static func firstLine(of data: Data) -> Data {
+        if let nl = data.firstIndex(of: 0x0A) {
+            return data[data.startIndex..<nl]
+        }
+        return data
+    }
+
     /// Decode a daemon reply, turning opaque Foundation decoding errors
     /// ("未能读取数据，因为它的格式不正确") into a message that shows what was actually received.
     static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
@@ -30,6 +38,8 @@ enum UnixSocketRPC {
                 detail = "缺少字段 \(key.stringValue)"
             case DecodingError.typeMismatch(_, let ctx), DecodingError.valueNotFound(_, let ctx):
                 detail = "字段类型不符 \(ctx.codingPath.map(\.stringValue).joined(separator: "."))"
+            case DecodingError.dataCorrupted(let ctx):
+                detail = ctx.debugDescription.isEmpty ? "非法 JSON" : "非法 JSON（\(ctx.debugDescription)）"
             default:
                 detail = "非法 JSON"
             }
@@ -110,8 +120,11 @@ enum UnixSocketRPC {
                 ])
             }
             if n == 0 { break }
+            if let nl = chunk[0..<n].firstIndex(of: 0x0A) {
+                response.append(chunk, count: nl)
+                break
+            }
             response.append(chunk, count: n)
-            if chunk[0..<n].contains(0x0A) { break }
         }
         if response.isEmpty {
             throw NSError(domain: "MacUDF", code: -2, userInfo: [
@@ -672,9 +685,10 @@ final class MacUDFController: ObservableObject {
     func copyDiagnostics() {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let mfVer = MacFuseInstaller.installedVersion() ?? "未安装"
         var lines = [
             "MacUDF \(version) (\(build)) · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
-            "macFUSE: \(status?.macfuse5State ?? "?") · 自动挂载: \(autoMount) · 挂载方式: \(backendPref.rawValue)",
+            "macFUSE: \(status?.macfuse5State ?? "?")（v\(mfVer)） · 自动挂载: \(autoMount) · 挂载方式: \(backendPref.rawValue)",
         ]
         if let act = status?.active {
             lines.append("已挂载: \(act.label) · \(act.mediaProfile) · \(act.backend) · 会话: \(act.sessionState ?? "?")")
@@ -941,6 +955,7 @@ final class MacUDFController: ObservableObject {
 
     func installMacFuseOnline() {
         guard !isBusy else { return }
+        page = .main
         isBusy = true
         busyLabel = "正在准备安装 macFUSE 5..."
         localProgressPhase = "正在查询 macFUSE 5 官方最新版本..."
@@ -1005,6 +1020,7 @@ final class MacUDFController: ObservableObject {
             return
         }
 
+        page = .main
         isBusy = true
         busyLabel = "正在校验并安装本地 macFUSE 5 安装包..."
         localProgressPhase = "正在校验官方 Apple 开发者签名..."

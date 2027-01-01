@@ -171,6 +171,39 @@ private final class DownloadBridge: NSObject, URLSessionDownloadDelegate, @unche
 enum MacFuseInstaller {
     typealias ProgressCallback = @Sendable (_ phase: String, _ done: UInt64, _ total: UInt64) -> Void
 
+    /// Minimum macFUSE 5 version with macOS 26/27 FSKit reclaim & open/close stability fixes.
+    static let recommendedMinVersion = "5.5.0"
+
+    /// Read installed macFUSE version from `/Library/Filesystems/macfuse.fs/Contents/Info.plist`.
+    static func installedVersion() -> String? {
+        let plistPath = "/Library/Filesystems/macfuse.fs/Contents/Info.plist"
+        guard let dict = NSDictionary(contentsOfFile: plistPath) as? [String: Any],
+              let ver = dict["CFBundleShortVersionString"] as? String,
+              !ver.isEmpty
+        else {
+            return nil
+        }
+        return ver
+    }
+
+    /// Compare dotted numeric version strings (e.g. `"5.2.0"` < `"5.5.0"`).
+    static func isVersionOlder(_ version: String, than minimum: String) -> Bool {
+        let parse: (String) -> [Int] = { s in
+            s.split(separator: ".").map { part in
+                Int(part.prefix(while: \.isNumber)) ?? 0
+            }
+        }
+        let lhs = parse(version)
+        let rhs = parse(minimum)
+        let count = max(lhs.count, rhs.count)
+        for i in 0..<count {
+            let a = i < lhs.count ? lhs[i] : 0
+            let b = i < rhs.count ? rhs[i] : 0
+            if a != b { return a < b }
+        }
+        return false
+    }
+
     /// Fetch latest official macFUSE 5 release metadata, download `.dmg`, verify SHA-256 + Apple Developer signature,
     /// and run the privileged macOS package installer.
     static func installLatestOnline(onProgress: @escaping ProgressCallback) async throws -> String {

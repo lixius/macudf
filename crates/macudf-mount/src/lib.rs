@@ -103,7 +103,7 @@ pub(crate) fn mount_table_contains_mountpoint(mount_output: &str, mountpoint: &P
 
 /// Inspect the kernel mount table via `/sbin/mount` (non-blocking; does not touch vnodes)
 /// to verify whether `mountpoint` is still mounted before escalating to force unmount.
-fn is_mountpoint_present(mountpoint: &Path) -> bool {
+pub(crate) fn is_mountpoint_present(mountpoint: &Path) -> bool {
     let Ok(out) = Command::new("/sbin/mount").output() else {
         return true; // fail-open to existing unmount path if /sbin/mount cannot run
     };

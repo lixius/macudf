@@ -59,4 +59,19 @@ struct ModelsTests {
         #expect(formatBytes(1536) == "1.5 KiB")
         #expect(formatBytes(700 * 1024 * 1024) == "700.0 MiB")
     }
+
+    @Test func firstLineStripsTrailingSecondLine() throws {
+        let combined = #"{"ok":true,"mount_phase":null}"# + "\n" + #"{"ok":false,"error":"trailing"}"# + "\n"
+        let frame = UnixSocketRPC.firstLine(of: Data(combined.utf8))
+        let st = try UnixSocketRPC.decode(DaemonStatus.self, from: frame)
+        #expect(st.ok == true)
+    }
+
+    @Test func macfuseVersionComparison() {
+        #expect(MacFuseInstaller.isVersionOlder("5.2.0", than: "5.5.0"))
+        #expect(MacFuseInstaller.isVersionOlder("5.4.9", than: "5.5.0"))
+        #expect(!MacFuseInstaller.isVersionOlder("5.5.0", than: "5.5.0"))
+        #expect(!MacFuseInstaller.isVersionOlder("5.5.1", than: "5.5.0"))
+        #expect(!MacFuseInstaller.isVersionOlder("5.10.0", than: "5.5.0"))
+    }
 }

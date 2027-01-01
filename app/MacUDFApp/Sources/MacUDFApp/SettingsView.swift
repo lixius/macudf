@@ -79,15 +79,26 @@ struct SettingsPage: View {
 
             section("macFUSE 5（原生 FSKit 挂载）") {
                 let state = controller.status?.macfuse5State ?? "unknown"
+                let installedVer = MacFuseInstaller.installedVersion()
+                let isOutdated = installedVer.map {
+                    MacFuseInstaller.isVersionOlder($0, than: MacFuseInstaller.recommendedMinVersion)
+                } ?? false
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(state == "ready" ? Color.green : Color.orange)
+                        .fill(state == "ready" ? (isOutdated ? Color.orange : Color.green) : Color.orange)
                         .frame(width: 7, height: 7)
-                    Text(macfuseStateTitle(state))
+                    Text(macfuseStateTitle(state, version: installedVer))
                         .font(.caption)
                     Spacer()
                 }
-                caption("未就绪时会自动使用内置 NFSv3，照样可以读写。")
+                if isOutdated, let ver = installedVer {
+                    Text("当前 macFUSE \(ver) 较旧，在较新 macOS 上卸载时可能触发 FSKit 扩展崩溃导致弹盘超时，建议更新到 \(MacFuseInstaller.recommendedMinVersion)+。")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    caption("未就绪时会自动使用内置 NFSv3，照样可以读写。")
+                }
                 HStack(spacing: 6) {
                     if state == "not_installed" {
                         Button("一键安装") { controller.installMacFuseOnline() }
@@ -95,6 +106,8 @@ struct SettingsPage: View {
                         Button("本地安装包…") { controller.installMacFuseFromLocalPicker() }
                             .disabled(controller.isBusy)
                     } else {
+                        Button(isOutdated ? "更新到最新版" : "检查更新") { controller.installMacFuseOnline() }
+                            .disabled(controller.isBusy)
                         Button("重新注册扩展") { controller.registerMacFuseExtension() }
                             .disabled(controller.isBusy)
                         Button("打开扩展设置") { controller.openExtensionSettings() }
@@ -134,11 +147,12 @@ struct SettingsPage: View {
         .font(.caption)
     }
 
-    private func macfuseStateTitle(_ s: String) -> String {
+    private func macfuseStateTitle(_ s: String, version: String?) -> String {
+        let verSuffix = version.map { "（v\($0)）" } ?? ""
         switch s {
-        case "ready": return "已就绪"
-        case "needs_registration": return "已安装，FSKit 扩展未注册"
-        case "disabled": return "扩展未在系统设置中开启"
+        case "ready": return "已就绪\(verSuffix)"
+        case "needs_registration": return "已安装\(verSuffix)，FSKit 扩展未注册"
+        case "disabled": return "扩展未在系统设置中开启\(verSuffix)"
         case "not_installed": return "未安装"
         default: return "检测中…"
         }

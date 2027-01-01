@@ -892,13 +892,38 @@ impl<D: OpticalDevice + Send + 'static> Fuse3MountHandle<D> {
             std::mem::forget(ctx);
         }
 
-        // Only remove the empty mountpoint dir when unmount cleanly detached (never touch a timed-out vnode!)
-        if clean_unmount && !timed_out {
-            let _ = std::fs::remove_dir(&self.mountpoint);
+        // If `/sbin/umount` timed out (for instance because macFUSE's FSKit module crashed mid-reclaim
+        // and `fskitd` auto-ejected the dead mount), verify via non-blocking `/sbin/mount` whether
+        // the mountpoint is already detached once our FUSE loop has exited. Never touch a timed-out
+        // vnode with `remove_dir()`, but allow the caller to finish ejecting the optical disc cleanly
+        // instead of dropping exclusive SCSI access back into macOS's slow probe.
+        if !clean_unmount && self.loop_exited.load(Ordering::SeqCst) {
+            for attempt in 0..4 {
+                if !crate::is_mountpoint_present(&self.mountpoint) {
+                    clean_unmount = true;
+                    break;
+                }
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+
+        // Only remove the empty mountpoint dir when unmount cleanly detached without timing out
+        // (never stat/rmdir a timed-out vnode, which can put the daemon thread into `U` state).
+        if clean_unmount {
+            if !timed_out {
+                let _ = std::fs::remove_dir(&self.mountpoint);
+            } else {
+                eprintln!(
+                    "[macudf-mount] FSKit mountpoint {} detached after umount timeout (left directory untouched to avoid wedged vnode)",
+                    self.mountpoint.display()
+                );
+            }
             Ok(())
         } else {
             Err(MountError::UnmountFailed(format!(
-                "Mountpoint {} did not unmount cleanly (timed_out={timed_out})",
+                "挂载点 {} 未能正常卸载（timed_out={timed_out}；可能有程序仍在占用或 macFUSE 扩展无响应）",
                 self.mountpoint.display()
             )))
         }
